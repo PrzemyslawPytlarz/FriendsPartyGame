@@ -15,7 +15,7 @@ export class OneShotMode extends BaseGameMode {
     showStandings: false,
     gridType: 'none',
     allowRespawn: false,
-    accentColor: '#FF2E93',
+    accentColor: '#2B3A67',
     create: () => new OneShotMode(),
   };
 
@@ -75,7 +75,7 @@ export class DodgeballMode extends BaseGameMode {
     showStandings: false,
     gridType: 'none',
     allowRespawn: false,
-    accentColor: '#FF4757',
+    accentColor: '#2B3A67',
     create: () => new DodgeballMode(),
   };
 
@@ -160,17 +160,19 @@ export class KingOfTheRingMode extends BaseGameMode {
     showStandings: false,
     gridType: 'none',
     allowRespawn: false,
-    accentColor: '#00D2D3',
+    accentColor: '#2B3A67',
     create: () => new KingOfTheRingMode(),
   };
 
   private ringMesh: THREE.Mesh | null = null;
-  private ringRadius = 7.4;
+  private startRadius = 7.6;
+  private ringRadius = 7.6;
   private outsideTime: Map<PlayerId, number> = new Map();
 
   public onStart(ctx: RoundContext): void {
     super.onStart(ctx);
-    this.ringRadius = 7.6;
+    this.startRadius = ctx.arena.halfExtent + 0.1;
+    this.ringRadius = this.startRadius;
     this.outsideTime.clear();
     ctx.modeData.ringRadius = this.ringRadius;
 
@@ -191,7 +193,8 @@ export class KingOfTheRingMode extends BaseGameMode {
 
   public onFixedUpdate(ctx: RoundContext, dt: number): void {
     const progress = Math.min(1, ctx.elapsed / Math.max(10, ctx.roundDuration * 0.85));
-    this.ringRadius = Math.max(1.85, 7.6 - progress * 5.75);
+    const minRadius = 1.85;
+    this.ringRadius = Math.max(minRadius, this.startRadius - progress * (this.startRadius - minRadius));
     ctx.modeData.ringRadius = this.ringRadius;
 
     if (this.ringMesh) {
@@ -257,7 +260,7 @@ export class BossRaidMode extends BaseGameMode {
     showStandings: true,
     gridType: 'none',
     allowRespawn: false,
-    accentColor: '#FFB703',
+    accentColor: '#2B3A67',
     create: () => new BossRaidMode(),
   };
 

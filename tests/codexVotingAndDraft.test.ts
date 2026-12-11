@@ -34,8 +34,17 @@ describe('Codex Preferences, Mode Vote Pool, Chaos Draft & Match Settings', () =
     expect(clean.picksPerPlayer).toBe(4);
     expect(clean.cardsPerDraft).toBe(6);
 
-    // 4 active players * 2 picks + 1 clean first round = 9 rounds
+    // Default settings have bots OFF (only P1 enabled; P2-P4 off)
     const def = createDefaultMatchSettings();
+    expect(def.players[0].input).toBe('keyboard_p1');
+    expect(def.players[1].input).toBe('off');
+    expect(def.players[2].input).toBe('off');
+    expect(def.players[3].input).toBe('off');
+
+    // 4 active players * 2 picks + 1 clean first round = 9 rounds
+    def.players[1].input = 'bot';
+    def.players[2].input = 'bot';
+    def.players[3].input = 'bot';
     expect(getTotalPlannedRounds(def)).toBe(9);
     def.cleanFirstRound = false;
     expect(getTotalPlannedRounds(def)).toBe(8);

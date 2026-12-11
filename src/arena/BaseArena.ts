@@ -2,7 +2,15 @@ import type RAPIER from '@dimforge/rapier3d-compat';
 import * as THREE from 'three';
 import { AudioManager } from '../core/AudioManager';
 import { ArenaRuntimeView, GridTileInfo } from '../core/RoundContext';
-import { ArenaThemePalette, GridModeType, PlayerId, Vec3Like } from '../core/types';
+import {
+  ArenaThemePalette,
+  getSlimeColor,
+  GridModeType,
+  MAX_PLAYERS,
+  PlayerId,
+  Vec3Like,
+} from '../core/types';
+import type { ArenaNetSnapshot } from '../net/NetProtocol';
 import type { PlayerController } from '../player/PlayerController';
 import {
   BouncePad,
@@ -44,7 +52,8 @@ export const COLOR_DROP_COLORS = COLOR_DROP_PALETTE;
 
 export class BaseArena implements ArenaRuntimeView {
   public readonly id: string;
-  public readonly halfExtent = 7.5; // 15x15m primary footprint
+  public readonly arenaScale: number;
+  public readonly halfExtent: number; // 7.5m * arenaScale (15x15m up to ~28.5x28.5m for 12-16 players)
   public readonly floorY = 0;
   public readonly elevatedPoints: Vec3Like[] = [];
   public readonly spawnPoints: Vec3Like[] = [];
@@ -70,6 +79,11 @@ export class BaseArena implements ArenaRuntimeView {
   private billboardCanvas: HTMLCanvasElement | null = null;
   private billboardTex: THREE.CanvasTexture | null = null;
   private lavaMesh: THREE.Mesh | null = null;
+  private lavaY = -2;
+  private lavaActive = false;
+  private safeColorIndex = 0;
+  private safeColorHex = 0xff4757;
+  private safeColorName = 'RED';
   private ambientLight: THREE.HemisphereLight | null = null;
   private sunLight: THREE.DirectionalLight | null = null;
 
@@ -78,9 +92,12 @@ export class BaseArena implements ArenaRuntimeView {
     scene: THREE.Scene,
     rapier: typeof RAPIER | null,
     world: RAPIER.World | null,
-    gridType: GridModeType = 'none'
+    gridType: GridModeType = 'none',
+    arenaScale = 1.0
   ) {
     this.id = meta.id;
+    this.arenaScale = Math.max(1.0, arenaScale);
+    this.halfExtent = 7.5 * this.arenaScale;
     this.theme = meta.theme;
     this.scene = scene;
     this.rapier = rapier;
@@ -94,27 +111,38 @@ export class BaseArena implements ArenaRuntimeView {
       this.buildThemedGridDeck(gridType);
     } else {
       meta.build(this);
+      if (this.arenaScale !== 1.0) {
+        for (const sp of this.spawnPoints) {
+          sp.x *= this.arenaScale;
+          sp.z *= this.arenaScale;
+        }
+      }
     }
 
     if (this.spawnPoints.length < 4) {
       this.setDefaultSpawnPoints();
     }
+    this.expandSpawnPointsToMaxPlayers();
   }
 
   private setupLightingAndBackdrop(): void {
     this.scene.background = new THREE.Color(this.theme.skyTop);
-    this.scene.fog = new THREE.Fog(this.theme.fogColor, 26, 62);
+    this.scene.fog = new THREE.Fog(
+      this.theme.fogColor,
+      26 * this.arenaScale,
+      68 * this.arenaScale
+    );
 
     this.ambientLight = new THREE.HemisphereLight(this.theme.ambientHex, this.theme.skyBottom, 1.05);
     this.scene.add(this.ambientLight);
 
     this.sunLight = new THREE.DirectionalLight(this.theme.sunHex, 1.35);
-    this.sunLight.position.set(11, 20, 10);
+    this.sunLight.position.set(11 * this.arenaScale, 20 * this.arenaScale, 10 * this.arenaScale);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.set(1024, 1024);
     this.sunLight.shadow.camera.near = 2;
-    this.sunLight.shadow.camera.far = 52;
-    const d = 14;
+    this.sunLight.shadow.camera.far = 56 * this.arenaScale;
+    const d = 14 * this.arenaScale;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
@@ -124,19 +152,59 @@ export class BaseArena implements ArenaRuntimeView {
 
     // Subtle rim fill light from opposite angle for diorama readability
     const rim = new THREE.DirectionalLight(this.theme.platformAccent, 0.45);
-    rim.position.set(-10, 9, -11);
+    rim.position.set(-10 * this.arenaScale, 9 * this.arenaScale, -11 * this.arenaScale);
     this.root.add(rim);
   }
 
   private setDefaultSpawnPoints(): void {
     this.spawnPoints.length = 0;
-    const d = 4.2;
+    const d = 4.2 * this.arenaScale;
     this.spawnPoints.push(
       { x: -d, y: 1.4, z: -d },
       { x: d, y: 1.4, z: -d },
       { x: -d, y: 1.4, z: d },
       { x: d, y: 1.4, z: d }
     );
+  }
+
+  /**
+   * Ensures at least MAX_PLAYERS (16) well-spaced solid-floor spawn points exist on every map!
+   */
+  private expandSpawnPointsToMaxPlayers(): void {
+    if (this.spawnPoints.length >= MAX_PLAYERS) return;
+    const rings = [
+      { count: 12, radius: this.halfExtent * 0.64 },
+      { count: 8, radius: this.halfExtent * 0.36 },
+      { count: 16, radius: this.halfExtent * 0.78 },
+    ];
+    for (const ring of rings) {
+      for (let i = 0; i < ring.count && this.spawnPoints.length < MAX_PLAYERS; i++) {
+        const ang = (i / ring.count) * Math.PI * 2 + 0.22;
+        const cx = Math.cos(ang) * ring.radius;
+        const cz = Math.sin(ang) * ring.radius;
+        const groundY = this.getSafeGroundHeightAt(cx, cz);
+        if (groundY < -20) continue;
+        const tooClose = this.spawnPoints.some(
+          (sp) => Math.hypot(sp.x - cx, sp.z - cz) < 1.45
+        );
+        if (tooClose) continue;
+        this.spawnPoints.push({ x: cx, y: groundY + 1.35, z: cz });
+      }
+    }
+    let cursor = 0;
+    while (this.spawnPoints.length < MAX_PLAYERS && this.spawnPoints.length > 0) {
+      const base = this.spawnPoints[cursor % this.spawnPoints.length];
+      const ang = (cursor * 2.39996) % (Math.PI * 2);
+      const cx = base.x + Math.cos(ang) * 1.1;
+      const cz = base.z + Math.sin(ang) * 1.1;
+      const gy = this.getSafeGroundHeightAt(cx, cz);
+      this.spawnPoints.push({
+        x: gy > -20 ? cx : base.x,
+        y: (gy > -20 ? gy : base.y - 1.35) + 1.35,
+        z: gy > -20 ? cz : base.z,
+      });
+      cursor++;
+    }
   }
 
   /**
@@ -155,51 +223,57 @@ export class BaseArena implements ArenaRuntimeView {
     trimHeight = 0.16,
     addPhysics = true
   ): void {
+    const s = this.arenaScale;
+    const sx = x * s;
+    const sz = z * s;
+    const sw = width * s;
+    const sd = depth * s;
+
     const clampedTrimH = Math.min(trimHeight, height * 0.45);
     const bodyH = Math.max(0.05, height - clampedTrimH);
     const bCol = baseColor ?? this.theme.platformMain;
     const tCol = trimColor ?? this.theme.platformTrim;
 
     const baseMesh = new THREE.Mesh(
-      new THREE.BoxGeometry(width, bodyH, depth),
+      new THREE.BoxGeometry(sw, bodyH, sd),
       new THREE.MeshStandardMaterial({ color: bCol, roughness: 0.62, metalness: 0.05 })
     );
-    baseMesh.position.set(x, topY - clampedTrimH - bodyH * 0.5, z);
+    baseMesh.position.set(sx, topY - clampedTrimH - bodyH * 0.5, sz);
     baseMesh.castShadow = true;
     baseMesh.receiveShadow = true;
     this.root.add(baseMesh);
 
     const trimMesh = new THREE.Mesh(
-      new THREE.BoxGeometry(width, clampedTrimH, depth),
+      new THREE.BoxGeometry(sw, clampedTrimH, sd),
       new THREE.MeshStandardMaterial({ color: tCol, roughness: 0.4, metalness: 0.08 })
     );
-    trimMesh.position.set(x, topY - clampedTrimH * 0.5, z);
+    trimMesh.position.set(sx, topY - clampedTrimH * 0.5, sz);
     trimMesh.castShadow = true;
     trimMesh.receiveShadow = true;
     this.root.add(trimMesh);
 
     if (addPhysics) {
       this.staticBounds.push({
-        minX: x - width * 0.5,
-        maxX: x + width * 0.5,
+        minX: sx - sw * 0.5,
+        maxX: sx + sw * 0.5,
         minY: topY - height,
         maxY: topY,
-        minZ: z - depth * 0.5,
-        maxZ: z + depth * 0.5,
+        minZ: sz - sd * 0.5,
+        maxZ: sz + sd * 0.5,
       });
 
       if (topY >= 0.65) {
-        this.elevatedPoints.push({ x, y: topY, z });
+        this.elevatedPoints.push({ x: sx, y: topY, z: sz });
       }
 
       if (this.rapier && this.world) {
         const bodyDesc = this.rapier.RigidBodyDesc.fixed().setTranslation(
-          x,
+          sx,
           topY - height * 0.5,
-          z
+          sz
         );
         const body = this.world.createRigidBody(bodyDesc);
-        const colDesc = this.rapier.ColliderDesc.cuboid(width * 0.5, height * 0.5, depth * 0.5).setFriction(0.6);
+        const colDesc = this.rapier.ColliderDesc.cuboid(sw * 0.5, height * 0.5, sd * 0.5).setFriction(0.6);
         this.world.createCollider(colDesc, body);
       }
     }
@@ -209,14 +283,20 @@ export class BaseArena implements ArenaRuntimeView {
    * Decorative non-colliding pillar / spire / visual prop.
    */
   public addDecorMesh(mesh: THREE.Object3D): void {
+    if (this.arenaScale !== 1.0) {
+      mesh.position.x *= this.arenaScale;
+      mesh.position.z *= this.arenaScale;
+    }
     this.root.add(mesh);
   }
 
   public addCrate(x: number, floorTopY: number, z: number, size = 0.96, colorMain?: number, colorFrame?: number): void {
+    const sx = x * this.arenaScale;
+    const sz = z * this.arenaScale;
     const crate = new PushableCrate(
-      x,
+      sx,
       floorTopY + size * 0.5 + 0.02,
-      z,
+      sz,
       size,
       colorMain ?? this.theme.platformAccent,
       colorFrame ?? this.theme.platformMain,
@@ -225,7 +305,7 @@ export class BaseArena implements ArenaRuntimeView {
     );
     this.crates.push(crate);
     this.root.add(crate.group);
-    this.elevatedPoints.push({ x, y: floorTopY + size, z });
+    this.elevatedPoints.push({ x: sx, y: floorTopY + size, z: sz });
   }
 
   public addMovingPlatform(opts: {
@@ -239,12 +319,13 @@ export class BaseArena implements ArenaRuntimeView {
     baseColor?: number;
     trimColor?: number;
   }): void {
+    const s = this.arenaScale;
     const mp = new MovingPlatform({
-      start: opts.start,
-      end: opts.end,
-      width: opts.width,
+      start: { x: opts.start.x * s, y: opts.start.y, z: opts.start.z * s },
+      end: { x: opts.end.x * s, y: opts.end.y, z: opts.end.z * s },
+      width: opts.width * s,
       height: opts.height ?? 0.45,
-      depth: opts.depth,
+      depth: opts.depth * s,
       speed: opts.speed,
       phase: opts.phase ?? 0,
       baseColor: opts.baseColor ?? this.theme.platformMain,
@@ -257,16 +338,16 @@ export class BaseArena implements ArenaRuntimeView {
   }
 
   public addBouncePad(x: number, floorTopY: number, z: number, colorHex?: number, launchSpeed = 13.8): void {
-    const pad = new BouncePad(x, floorTopY, z, colorHex ?? 0x2ed573, launchSpeed);
+    const pad = new BouncePad(x * this.arenaScale, floorTopY, z * this.arenaScale, colorHex ?? 0x2ed573, launchSpeed);
     this.bouncePads.push(pad);
     this.root.add(pad.group);
   }
 
   public addBumper(x: number, floorTopY: number, z: number, colorHex?: number): void {
     const bumper = new PinballBumper(
-      x,
+      x * this.arenaScale,
       floorTopY,
-      z,
+      z * this.arenaScale,
       colorHex ?? this.theme.platformAccent,
       this.rapier,
       this.world
@@ -282,8 +363,8 @@ export class BaseArena implements ArenaRuntimeView {
   private buildThemedGridDeck(gridType: Exclude<GridModeType, 'none'>): void {
     const N = gridType === 'crumble7' ? 7 : gridType === 'colorDrop6' ? 6 : 8;
     this.gridSize = N;
-    this.gridSpan = 14.4;
-    const gap = 0.08;
+    this.gridSpan = 14.4 * this.arenaScale;
+    const gap = 0.08 * this.arenaScale;
     const tileStep = this.gridSpan / N;
     const tileVisualSize = tileStep - gap;
     const tileHeight = 0.56;
@@ -295,7 +376,7 @@ export class BaseArena implements ArenaRuntimeView {
           new THREE.CylinderGeometry(0.35, 0.5, 1.4, 8),
           new THREE.MeshStandardMaterial({ color: this.theme.platformAccent, roughness: 0.4 })
         );
-        pillar.position.set(sx * 8.15, -0.3, sz * 8.15);
+        pillar.position.set(sx * 8.15 * this.arenaScale, -0.3, sz * 8.15 * this.arenaScale);
         this.root.add(pillar);
       }
     }
@@ -384,7 +465,7 @@ export class BaseArena implements ArenaRuntimeView {
 
   private buildColorDropBillboard(): void {
     const boardGroup = new THREE.Group();
-    boardGroup.position.set(0, 3.2, -9.2);
+    boardGroup.position.set(0, 3.2, -9.2 * this.arenaScale);
 
     const frameMat = new THREE.MeshStandardMaterial({ color: 0x1e2336, roughness: 0.4 });
     const frame = new THREE.Mesh(new THREE.BoxGeometry(6.8, 3.1, 0.42), frameMat);
@@ -425,7 +506,10 @@ export class BaseArena implements ArenaRuntimeView {
     this.root.add(boardGroup);
   }
 
-  public setColorDropSafeColor(_colorIndex: number, colorHex: number, colorName: string): void {
+  public setColorDropSafeColor(colorIndex: number, colorHex: number, colorName: string): void {
+    this.safeColorIndex = colorIndex;
+    this.safeColorHex = colorHex;
+    this.safeColorName = colorName;
     if (this.billboardPanelMat) {
       this.billboardPanelMat.color.setHex(colorHex);
       this.billboardPanelMat.emissive.setHex(colorHex);
@@ -505,7 +589,8 @@ export class BaseArena implements ArenaRuntimeView {
 
   public setLavaHeight(y: number, active: boolean): void {
     if (!this.lavaMesh) {
-      const geo = new THREE.PlaneGeometry(36, 36);
+      const span = 36 * this.arenaScale;
+      const geo = new THREE.PlaneGeometry(span, span);
       geo.rotateX(-Math.PI / 2);
       const mat = new THREE.MeshStandardMaterial({
         color: 0xff4500,
@@ -518,8 +603,134 @@ export class BaseArena implements ArenaRuntimeView {
       this.lavaMesh = new THREE.Mesh(geo, mat);
       this.root.add(this.lavaMesh);
     }
+    this.lavaY = y;
+    this.lavaActive = active;
     this.lavaMesh.visible = active;
     this.lavaMesh.position.y = y;
+  }
+
+  public exportNetSnapshot(): ArenaNetSnapshot {
+    const snap: ArenaNetSnapshot = {
+      crates: this.crates.map((c) => {
+        const p = c.group.position;
+        const q = c.group.quaternion;
+        return [
+          Number(p.x.toFixed(3)),
+          Number(p.y.toFixed(3)),
+          Number(p.z.toFixed(3)),
+          Number(q.x.toFixed(3)),
+          Number(q.y.toFixed(3)),
+          Number(q.z.toFixed(3)),
+          Number(q.w.toFixed(3)),
+        ];
+      }),
+      movingPlatforms: this.movingPlatforms.map((mp) => [
+        Number(mp.currentPos.x.toFixed(3)),
+        Number(mp.currentPos.y.toFixed(3)),
+        Number(mp.currentPos.z.toFixed(3)),
+      ]),
+      lava: [Number(this.lavaY.toFixed(3)), this.lavaActive],
+    };
+
+    if (this.gridType === 'crumble7') {
+      snap.crumbleStates = this.tiles.map((t) =>
+        t.info.state === 'fallen' ? 2 : t.info.state === 'cracking' ? 1 : 0
+      );
+    } else if (this.gridType === 'colorDrop6') {
+      snap.colorDrop = {
+        fallenMask: this.tiles.map((t) => (t.info.state === 'fallen' ? 1 : 0)),
+        safeColorIndex: this.safeColorIndex,
+        safeColorHex: this.safeColorHex,
+        safeColorName: this.safeColorName,
+      };
+    } else if (this.gridType === 'paint8') {
+      snap.paintOwners = this.tiles.map((t) => (t.info.ownerId === null ? -1 : t.info.ownerId));
+    }
+
+    return snap;
+  }
+
+  public applyNetSnapshot(
+    snap: ArenaNetSnapshot,
+    lerpAlpha = 0.4,
+    playerColorHexMap?: Map<PlayerId, number>
+  ): void {
+    for (let i = 0; i < this.crates.length && i < snap.crates.length; i++) {
+      const c = this.crates[i];
+      const [x, y, z, qx, qy, qz, qw] = snap.crates[i];
+      c.group.position.x += (x - c.group.position.x) * lerpAlpha;
+      c.group.position.y += (y - c.group.position.y) * lerpAlpha;
+      c.group.position.z += (z - c.group.position.z) * lerpAlpha;
+      c.group.quaternion.slerp(new THREE.Quaternion(qx, qy, qz, qw), lerpAlpha);
+    }
+
+    for (let i = 0; i < this.movingPlatforms.length && i < snap.movingPlatforms.length; i++) {
+      const mp = this.movingPlatforms[i];
+      const [x, y, z] = snap.movingPlatforms[i];
+      mp.currentPos.x += (x - mp.currentPos.x) * lerpAlpha;
+      mp.currentPos.y += (y - mp.currentPos.y) * lerpAlpha;
+      mp.currentPos.z += (z - mp.currentPos.z) * lerpAlpha;
+      mp.group.position.copy(mp.currentPos);
+    }
+
+    if (snap.lava[1] || this.lavaActive) {
+      this.setLavaHeight(snap.lava[0], snap.lava[1]);
+    }
+
+    if (snap.crumbleStates && this.gridType === 'crumble7') {
+      for (let i = 0; i < this.tiles.length && i < snap.crumbleStates.length; i++) {
+        const t = this.tiles[i];
+        const st = snap.crumbleStates[i];
+        if (st === 2) {
+          t.info.state = 'fallen';
+          t.mesh.visible = false;
+          t.mesh.position.y = -20;
+        } else if (st === 1) {
+          t.info.state = 'cracking';
+          t.mesh.visible = true;
+          t.mesh.position.y = t.baseY - 0.04;
+          t.material.color.setHex(0xff6b35);
+          t.material.emissive.setHex(0x8a2300);
+        } else {
+          t.info.state = 'solid';
+          t.mesh.visible = true;
+          t.mesh.position.y = t.baseY;
+        }
+      }
+    }
+
+    if (snap.colorDrop && this.gridType === 'colorDrop6') {
+      if (
+        snap.colorDrop.safeColorIndex !== this.safeColorIndex ||
+        snap.colorDrop.safeColorName !== this.safeColorName
+      ) {
+        this.setColorDropSafeColor(
+          snap.colorDrop.safeColorIndex,
+          snap.colorDrop.safeColorHex,
+          snap.colorDrop.safeColorName
+        );
+      }
+      for (let i = 0; i < this.tiles.length && i < snap.colorDrop.fallenMask.length; i++) {
+        const t = this.tiles[i];
+        const fallen = snap.colorDrop.fallenMask[i] === 1;
+        t.info.state = fallen ? 'fallen' : 'solid';
+        t.mesh.visible = !fallen;
+        t.mesh.position.y = fallen ? -18 : t.baseY;
+      }
+    }
+
+    if (snap.paintOwners && this.gridType === 'paint8') {
+      for (let i = 0; i < this.tiles.length && i < snap.paintOwners.length; i++) {
+        const t = this.tiles[i];
+        const owner = snap.paintOwners[i];
+        if (owner >= 0 && owner < MAX_PLAYERS) {
+          if (t.info.ownerId !== owner) {
+            const hex = playerColorHexMap?.get(owner) ?? getSlimeColor(owner, owner).hex;
+            this.paintTile(i, owner as PlayerId, hex);
+          }
+        }
+      }
+    }
   }
 
   public getSafeGroundHeightAt(x: number, z: number): number {

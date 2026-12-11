@@ -6,8 +6,10 @@ import {
   RoundContext,
 } from '../core/RoundContext';
 import { PlayerId } from '../core/types';
+import type { EntitiesNetSnapshot } from '../net/NetProtocol';
 
 interface ProjectileEntity {
+  id: number;
   mesh: THREE.Mesh;
   ownerId: PlayerId;
   x: number;
@@ -16,6 +18,7 @@ interface ProjectileEntity {
   vx: number;
   vz: number;
   radius: number;
+  colorHex: number;
   lethal: boolean;
   damage: number;
   life: number;
@@ -25,6 +28,7 @@ interface ProjectileEntity {
 }
 
 interface MineEntity {
+  id: number;
   group: THREE.Group;
   ledMat: THREE.MeshBasicMaterial;
   x: number;
@@ -50,6 +54,7 @@ interface PickupEntity {
 }
 
 interface SkyHazardEntity {
+  id: number;
   kind: 'meteor' | 'anvil' | 'lightning';
   group: THREE.Group;
   fallingMesh: THREE.Object3D;
@@ -64,6 +69,7 @@ interface SkyHazardEntity {
 }
 
 interface FallingBlockEntity {
+  id: number;
   group: THREE.Group;
   blockMesh: THREE.Mesh;
   shadowMesh: THREE.Mesh;
@@ -72,6 +78,7 @@ interface FallingBlockEntity {
   w: number;
   h: number;
   d: number;
+  colorHex: number;
   timer: number;
   duration: number;
   landed: boolean;
@@ -111,6 +118,8 @@ export class ArenaEntities implements ArenaEntitiesView {
   private shockwaves: ShockwaveEntity[] = [];
   private gibs: GibPiece[] = [];
   private nextPickupId = 1;
+  private nextNetEntityId = 1;
+  private remoteMirrors: Map<string, THREE.Object3D> = new Map();
 
   private blackHoleGroup: THREE.Group | null = null;
   private blackHoleActive = false;
@@ -175,6 +184,7 @@ export class ArenaEntities implements ArenaEntitiesView {
     this.root.add(mesh);
 
     this.projectiles.push({
+      id: this.nextNetEntityId++,
       mesh,
       ownerId: opts.ownerId,
       x: opts.x,
@@ -183,6 +193,7 @@ export class ArenaEntities implements ArenaEntitiesView {
       vx: opts.vx,
       vz: opts.vz,
       radius: opts.radius,
+      colorHex: opts.colorHex,
       lethal: opts.lethal,
       damage: opts.damage ?? 0,
       life: opts.life,
@@ -218,7 +229,17 @@ export class ArenaEntities implements ArenaEntitiesView {
 
     group.add(disc, led, ring);
     this.root.add(group);
-    this.mines.push({ group, ledMat, x, y, z, ownerId, armTimer: armDelay, age: 0 });
+    this.mines.push({
+      id: this.nextNetEntityId++,
+      group,
+      ledMat,
+      x,
+      y,
+      z,
+      ownerId,
+      armTimer: armDelay,
+      age: 0,
+    });
   }
 
   public spawnShockwave(x: number, y: number, z: number, radius: number, colorHex: number): void {
@@ -268,6 +289,7 @@ export class ArenaEntities implements ArenaEntitiesView {
     this.root.add(group);
 
     this.skyHazards.push({
+      id: this.nextNetEntityId++,
       kind: 'meteor',
       group,
       fallingMesh: meteor,
@@ -312,6 +334,7 @@ export class ArenaEntities implements ArenaEntitiesView {
     this.root.add(group);
 
     this.skyHazards.push({
+      id: this.nextNetEntityId++,
       kind: 'anvil',
       group,
       fallingMesh: anvilGroup,
@@ -353,6 +376,7 @@ export class ArenaEntities implements ArenaEntitiesView {
     this.root.add(group);
 
     this.skyHazards.push({
+      id: this.nextNetEntityId++,
       kind: 'lightning',
       group,
       fallingMesh: bolt,
@@ -515,6 +539,7 @@ export class ArenaEntities implements ArenaEntitiesView {
     group.add(shadow, block);
     this.root.add(group);
     this.fallingBlocks.push({
+      id: this.nextNetEntityId++,
       group,
       blockMesh: block,
       shadowMesh: shadow,
@@ -523,6 +548,7 @@ export class ArenaEntities implements ArenaEntitiesView {
       w: width,
       h: height,
       d: depth,
+      colorHex,
       timer: 1.3,
       duration: 1.3,
       landed: false,
@@ -987,6 +1013,350 @@ export class ArenaEntities implements ArenaEntitiesView {
     }
   }
 
+  public exportNetSnapshot(): EntitiesNetSnapshot {
+    return {
+      projectiles: this.projectiles.map((p) => ({
+        id: p.id,
+        kind: p.kind,
+        x: Number(p.x.toFixed(2)),
+        y: Number(p.y.toFixed(2)),
+        z: Number(p.z.toFixed(2)),
+        radius: Number(p.radius.toFixed(2)),
+        colorHex: p.colorHex,
+      })),
+      mines: this.mines.map((m) => ({
+        id: m.id,
+        x: Number(m.x.toFixed(2)),
+        y: Number(m.y.toFixed(2)),
+        z: Number(m.z.toFixed(2)),
+        armed: m.armTimer <= 0,
+      })),
+      pickups: this.pickups.map((pk) => ({
+        id: pk.id,
+        type: pk.type,
+        x: Number(pk.x.toFixed(2)),
+        y: Number(pk.y.toFixed(2)),
+        z: Number(pk.z.toFixed(2)),
+      })),
+      skyHazards: this.skyHazards.map((h) => ({
+        id: h.id,
+        kind: h.kind,
+        x: Number(h.x.toFixed(2)),
+        z: Number(h.z.toFixed(2)),
+        timer: Number(h.timer.toFixed(2)),
+        duration: Number(h.duration.toFixed(2)),
+        radius: Number(h.radius.toFixed(2)),
+        struck: h.struck,
+      })),
+      fallingBlocks: this.fallingBlocks.map((fb) => ({
+        id: fb.id,
+        x: Number(fb.x.toFixed(2)),
+        z: Number(fb.z.toFixed(2)),
+        w: Number(fb.w.toFixed(2)),
+        h: Number(fb.h.toFixed(2)),
+        d: Number(fb.d.toFixed(2)),
+        timer: Number(fb.timer.toFixed(2)),
+        duration: Number(fb.duration.toFixed(2)),
+        landed: fb.landed,
+        colorHex: fb.colorHex,
+      })),
+      blackHole: {
+        active: this.blackHoleActive,
+        x: Number(this.blackHolePos.x.toFixed(2)),
+        z: Number(this.blackHolePos.z.toFixed(2)),
+      },
+      portalEdges: Boolean(this.portalGroup),
+    };
+  }
+
+  /**
+   * Mirrors host entity snapshots into local Three.js meshes on remote /game PCs.
+   */
+  public applyRemoteSnapshot(snap: EntitiesNetSnapshot, elapsed: number): void {
+    const seen = new Set<string>();
+
+    // Projectiles
+    for (const p of snap.projectiles) {
+      const key = `proj_${p.id}`;
+      seen.add(key);
+      let obj = this.remoteMirrors.get(key);
+      if (!obj) {
+        const geo =
+          p.kind === 'laser'
+            ? new THREE.CylinderGeometry(p.radius * 0.55, p.radius * 0.55, 1.35, 10)
+            : new THREE.SphereGeometry(p.radius, 12, 10);
+        if (p.kind === 'laser') geo.rotateX(Math.PI / 2);
+        obj = new THREE.Mesh(
+          geo,
+          new THREE.MeshStandardMaterial({
+            color: p.colorHex,
+            emissive: p.colorHex,
+            emissiveIntensity: p.kind === 'dodgeball' ? 0.25 : 0.7,
+            roughness: 0.25,
+          })
+        );
+        this.root.add(obj);
+        this.remoteMirrors.set(key, obj);
+      }
+      obj.position.set(p.x, p.y, p.z);
+    }
+
+    // Mines
+    for (const m of snap.mines) {
+      const key = `mine_${m.id}`;
+      seen.add(key);
+      let obj = this.remoteMirrors.get(key);
+      if (!obj) {
+        const g = new THREE.Group();
+        const disc = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.45, 0.52, 0.16, 16),
+          new THREE.MeshStandardMaterial({ color: 0x252a3c, roughness: 0.45, metalness: 0.3 })
+        );
+        const led = new THREE.Mesh(
+          new THREE.SphereGeometry(0.14, 10, 8),
+          new THREE.MeshBasicMaterial({ color: m.armed ? 0xff1e42 : 0xffc312 })
+        );
+        led.position.y = 0.14;
+        led.name = 'led';
+        g.add(disc, led);
+        obj = g;
+        this.root.add(obj);
+        this.remoteMirrors.set(key, obj);
+      }
+      obj.position.set(m.x, m.y, m.z);
+      const led = obj.getObjectByName('led') as THREE.Mesh | undefined;
+      if (led) {
+        (led.material as THREE.MeshBasicMaterial).color.setHex(
+          m.armed ? (Math.sin(elapsed * 14) > 0 ? 0xff1e42 : 0x550011) : 0xffc312
+        );
+      }
+    }
+
+    // Pickups
+    for (const pk of snap.pickups) {
+      const key = `pick_${pk.id}`;
+      seen.add(key);
+      let obj = this.remoteMirrors.get(key);
+      if (!obj) {
+        if (pk.type === 'coin') {
+          const geo = new THREE.CylinderGeometry(0.42, 0.42, 0.14, 18);
+          geo.rotateZ(Math.PI / 2);
+          obj = new THREE.Mesh(
+            geo,
+            new THREE.MeshStandardMaterial({
+              color: 0xffd700,
+              emissive: 0xb8860b,
+              emissiveIntensity: 0.35,
+              metalness: 0.5,
+              roughness: 0.22,
+            })
+          );
+        } else if (pk.type === 'dodgeball') {
+          obj = new THREE.Mesh(
+            new THREE.SphereGeometry(0.44, 16, 14),
+            new THREE.MeshStandardMaterial({ color: 0xff3b30, emissive: 0x660000, roughness: 0.32 })
+          );
+        } else if (pk.type === 'crate') {
+          obj = new THREE.Mesh(
+            new THREE.BoxGeometry(0.88, 0.88, 0.88),
+            new THREE.MeshStandardMaterial({
+              color: 0xa55eea,
+              emissive: 0x7331b5,
+              emissiveIntensity: 0.5,
+              roughness: 0.3,
+            })
+          );
+        } else {
+          const g = new THREE.Group();
+          const mat = new THREE.MeshStandardMaterial({
+            color: 0xffd700,
+            emissive: 0x996515,
+            emissiveIntensity: 0.45,
+          });
+          g.add(new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.45, 0.3, 12), mat));
+          obj = g;
+        }
+        this.root.add(obj);
+        this.remoteMirrors.set(key, obj);
+      }
+      obj.position.set(pk.x, pk.y, pk.z);
+      obj.rotation.y = elapsed * 2.8;
+    }
+
+    // Sky Hazards (Meteor / Anvil / Lightning)
+    for (const h of snap.skyHazards) {
+      const key = `haz_${h.id}`;
+      seen.add(key);
+      let obj = this.remoteMirrors.get(key) as THREE.Group | undefined;
+      if (!obj) {
+        const g = new THREE.Group();
+        const ringGeo =
+          h.kind === 'anvil'
+            ? new THREE.CircleGeometry(h.radius, 22)
+            : new THREE.RingGeometry(Math.max(0.2, h.radius - 0.26), h.radius, 26);
+        ringGeo.rotateX(-Math.PI / 2);
+        const ringColor =
+          h.kind === 'meteor' ? 0xff3b30 : h.kind === 'lightning' ? 0x00f5d4 : 0x111524;
+        const ring = new THREE.Mesh(
+          ringGeo,
+          new THREE.MeshBasicMaterial({
+            color: ringColor,
+            transparent: true,
+            opacity: 0.72,
+            side: THREE.DoubleSide,
+          })
+        );
+        ring.position.y = 0.09;
+        let body: THREE.Object3D;
+        if (h.kind === 'meteor') {
+          body = new THREE.Mesh(
+            new THREE.DodecahedronGeometry(0.85, 0),
+            new THREE.MeshStandardMaterial({
+              color: 0xff5400,
+              emissive: 0xff2a00,
+              emissiveIntensity: 0.8,
+            })
+          );
+        } else if (h.kind === 'anvil') {
+          body = new THREE.Mesh(
+            new THREE.BoxGeometry(1.3, 0.9, 0.8),
+            new THREE.MeshStandardMaterial({ color: 0x343a40, metalness: 0.6, roughness: 0.35 })
+          );
+        } else {
+          body = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.28, 0.55, 16, 8),
+            new THREE.MeshBasicMaterial({ color: 0xfff3b0, transparent: true, opacity: 0.95 })
+          );
+        }
+        body.name = 'body';
+        g.add(ring, body);
+        g.position.set(h.x, 0, h.z);
+        obj = g;
+        this.root.add(obj);
+        this.remoteMirrors.set(key, obj);
+      }
+      const body = obj.getObjectByName('body');
+      if (body) {
+        const progress = Math.max(0, Math.min(1, 1 - h.timer / Math.max(0.05, h.duration)));
+        if (h.kind === 'lightning') {
+          body.visible = h.struck;
+          body.position.y = 8;
+        } else {
+          body.position.y = h.struck ? 0.5 : 18 * (1 - progress * progress);
+        }
+      }
+    }
+
+    // Falling Blocks
+    for (const fb of snap.fallingBlocks) {
+      const key = `blk_${fb.id}`;
+      seen.add(key);
+      let obj = this.remoteMirrors.get(key) as THREE.Group | undefined;
+      if (!obj) {
+        const g = new THREE.Group();
+        const shadow = new THREE.Mesh(
+          new THREE.PlaneGeometry(fb.w, fb.d),
+          new THREE.MeshBasicMaterial({
+            color: fb.colorHex,
+            transparent: true,
+            opacity: 0.42,
+            side: THREE.DoubleSide,
+          })
+        );
+        shadow.rotation.x = -Math.PI / 2;
+        shadow.position.y = 0.07;
+        shadow.name = 'shadow';
+        const block = new THREE.Mesh(
+          new THREE.BoxGeometry(fb.w, fb.h, fb.d),
+          new THREE.MeshStandardMaterial({ color: fb.colorHex, roughness: 0.38 })
+        );
+        block.name = 'block';
+        block.castShadow = true;
+        block.receiveShadow = true;
+        g.add(shadow, block);
+        g.position.set(fb.x, 0, fb.z);
+        obj = g;
+        this.root.add(obj);
+        this.remoteMirrors.set(key, obj);
+      }
+      const block = obj.getObjectByName('block');
+      const shadow = obj.getObjectByName('shadow');
+      if (block) {
+        if (fb.landed) {
+          block.position.y = fb.h * 0.5;
+          if (shadow) shadow.visible = false;
+        } else {
+          const prog = Math.max(0, Math.min(1, 1 - fb.timer / Math.max(0.05, fb.duration)));
+          block.position.y = fb.h * 0.5 + 15.5 * (1 - prog * prog);
+        }
+      }
+    }
+
+    // Remove stale mirrored meshes
+    for (const [key, obj] of this.remoteMirrors) {
+      if (!seen.has(key)) {
+        this.removeObject(obj);
+        this.remoteMirrors.delete(key);
+      }
+    }
+
+    // Black Hole & Portal Edges
+    this.setBlackHole(snap.blackHole.active, snap.blackHole.x, snap.blackHole.z);
+    this.setPortalEdgesVisible(snap.portalEdges, 7.5);
+  }
+
+  /**
+   * Animates local-only 60 FPS VFX (shockwaves, 16-piece gib shatter, black hole spin) on remote clients.
+   */
+  public updateVisualOnlyVfx(dt: number, getGroundHeight: (x: number, z: number) => number): void {
+    for (let i = this.shockwaves.length - 1; i >= 0; i--) {
+      const sw = this.shockwaves[i];
+      sw.age += dt;
+      const t = Math.min(1, sw.age / sw.duration);
+      sw.mesh.scale.setScalar(0.35 + t * sw.maxRadius);
+      (sw.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - t) * 0.9;
+      if (t >= 1) {
+        this.removeObject(sw.mesh);
+        this.shockwaves.splice(i, 1);
+      }
+    }
+
+    for (let i = this.gibs.length - 1; i >= 0; i--) {
+      const g = this.gibs[i];
+      g.age += dt;
+      g.vy -= 21 * dt;
+      g.x += g.vx * dt;
+      g.y += g.vy * dt;
+      g.z += g.vz * dt;
+
+      const gy = getGroundHeight(g.x, g.z);
+      if (gy > -20 && g.y < gy + 0.14 && g.vy < 0) {
+        g.y = gy + 0.14;
+        g.vy = -g.vy * 0.48;
+        g.vx *= 0.72;
+        g.vz *= 0.72;
+      }
+
+      g.mesh.position.set(g.x, g.y, g.z);
+      g.mesh.rotation.x += g.rx * dt;
+      g.mesh.rotation.y += g.ry * dt;
+      g.mesh.rotation.z += g.rz * dt;
+
+      const remain = Math.max(0, 1 - g.age / g.life);
+      if (remain < 0.3) {
+        g.mesh.scale.setScalar((remain / 0.3) * g.baseScale);
+      }
+      if (g.age >= g.life) {
+        this.removeObject(g.mesh);
+        this.gibs.splice(i, 1);
+      }
+    }
+
+    if (this.blackHoleGroup && this.blackHoleActive) {
+      this.blackHoleGroup.rotation.y += dt * 3.4;
+    }
+  }
+
   private removeObject(obj: THREE.Object3D): void {
     this.root.remove(obj);
     obj.traverse((child) => {
@@ -1009,6 +1379,8 @@ export class ArenaEntities implements ArenaEntitiesView {
     for (const fb of this.fallingBlocks) this.removeObject(fb.group);
     for (const sw of this.shockwaves) this.removeObject(sw.mesh);
     for (const g of this.gibs) this.removeObject(g.mesh);
+    for (const obj of this.remoteMirrors.values()) this.removeObject(obj);
+    this.remoteMirrors.clear();
     if (this.blackHoleGroup) {
       this.removeObject(this.blackHoleGroup);
       this.blackHoleGroup = null;

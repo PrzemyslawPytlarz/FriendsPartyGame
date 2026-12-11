@@ -9,6 +9,7 @@ export class BotBrain {
   private wanderAngle: number;
   private wanderTimer = 0;
   private jumpCooldown = 0;
+  private emergencyJumpsUsed = 0;
   private fakeoutJumpTimer: number;
   private actionDelay = 0;
 
@@ -30,6 +31,9 @@ export class BotBrain {
     this.jumpCooldown = Math.max(0, this.jumpCooldown - dt);
     this.fakeoutJumpTimer -= dt;
     this.actionDelay = Math.max(0, this.actionDelay - dt);
+    if (self.isGrounded) {
+      this.emergencyJumpsUsed = 0;
+    }
 
     const pos = self.getPosition();
     const aliveOthers = ctx.getAlivePlayers().filter((p) => p.id !== self.id);
@@ -158,7 +162,7 @@ export class BotBrain {
           desiredZ = pos.z - nearestEnemy.getPosition().z - pos.z * 0.25;
         }
       } else if (holderId !== null && holderId !== undefined) {
-        const holder = ctx.getPlayer(holderId as 0 | 1 | 2 | 3);
+        const holder = ctx.getPlayer(holderId);
         if (holder && holder.alive) {
           desiredX = holder.getPosition().x - pos.x;
           desiredZ = holder.getPosition().z - pos.z;
@@ -177,7 +181,7 @@ export class BotBrain {
         desiredX = nearestEnemy.getPosition().x - pos.x;
         desiredZ = nearestEnemy.getPosition().z - pos.z;
       } else if (holderId !== null && holderId !== undefined) {
-        const holder = ctx.getPlayer(holderId as 0 | 1 | 2 | 3);
+        const holder = ctx.getPlayer(holderId);
         if (holder && holder.alive) {
           desiredX = pos.x - holder.getPosition().x;
           desiredZ = pos.z - holder.getPosition().z;
@@ -327,12 +331,18 @@ export class BotBrain {
       }
     }
 
-    // Emergency off-stage Double Jump recovery: if falling off the arena, steer hard inward & double-jump!
+    // Emergency off-stage Double Jump recovery: steer inward and spend only the same fair
+    // mid-air recovery jump allowance that human players have (never infinite mid-air jumping!)
     let emergencyRecover = false;
+    const maxEmergencyAttempts = ctx.hasCard('flappy_jumps') ? 8 : ctx.hasCard('triple_jump') ? 2 : 1;
     if (!self.isGrounded && !ctx.arena.isOverSolidFloor(pos.x, pos.z) && pos.y < 0.35) {
       desiredX = -pos.x * 8.0;
       desiredZ = -pos.z * 8.0;
-      if (self.getVelocity().y < 0.5) {
+      if (
+        self.getVelocity().y < -0.5 &&
+        this.jumpCooldown <= 0 &&
+        this.emergencyJumpsUsed < maxEmergencyAttempts
+      ) {
         wantJump = true;
         emergencyRecover = true;
       }
@@ -367,10 +377,15 @@ export class BotBrain {
 
     // Compensate slightly if controls are inverted? No, let bots be hilariously challenged too,
     // just mildly adaptive!
-    if (wantJump && (this.jumpCooldown <= 0 || emergencyRecover)) {
+    if (wantJump && this.jumpCooldown <= 0) {
       out.jumpPressed = true;
       out.jumpHeld = true;
-      this.jumpCooldown = emergencyRecover ? 0.25 : 0.45;
+      if (emergencyRecover) {
+        this.emergencyJumpsUsed++;
+        this.jumpCooldown = 0.35;
+      } else {
+        this.jumpCooldown = 0.45;
+      }
     }
 
     if (wantAction && this.actionDelay <= 0) {

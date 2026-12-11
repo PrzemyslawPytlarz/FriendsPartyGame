@@ -1,7 +1,15 @@
 import * as THREE from 'three';
+import { CosmeticHatId } from '../core/cosmetics';
+import {
+  buildHatMesh3D,
+  CharacterHatType,
+  disposeObject3D,
+  getHatAnchorOffsetY,
+  ModeHatType,
+} from './HatMeshFactory';
 import { NORMAL_CHARACTER_SCALE } from './PlayerStats';
 
-export type CharacterHatType = 'none' | 'crown' | 'bomb' | 'ball' | 'boss' | 'zombie';
+export type { CharacterHatType, ModeHatType };
 
 const BASE_FOOT_Y = -0.5;
 
@@ -104,9 +112,13 @@ export class CharacterMesh {
   private readonly nametagCanvas: HTMLCanvasElement | null;
   private readonly nametagTexture: THREE.CanvasTexture | null;
 
-  private readonly baseColorHex: number;
+  private baseColorHex: number;
+  private currentTintHex: number | null = null;
+  private currentBubbleColorHex = 0x38e8ff;
   private currentTag: string | null = null;
   private currentHat: CharacterHatType = 'none';
+  private cosmeticHat: CosmeticHatId = 'none';
+  private modeHat: ModeHatType = 'none';
   private hatObject: THREE.Object3D | null = null;
   private currentScale = 1.0;
   private baseOpacityMultiplier = 1.0;
@@ -467,12 +479,47 @@ export class CharacterMesh {
     this.nametagSprite.position.y = 1.18 * NORMAL_CHARACTER_SCALE * mult + 0.54;
   }
 
+  public setBaseColor(hex: number): void {
+    this.baseColorHex = hex;
+    if (this.currentTintHex === null) {
+      this.softbodyMaterial.color.setHex(hex);
+      this.softbodyMaterial.emissive.setHex(hex);
+      this.coreMaterial.color.setHex(hex).multiplyScalar(0.56);
+      this.coreMaterial.emissive.setHex(hex);
+    }
+  }
+
   public setBodyTint(hex: number | null): void {
+    this.currentTintHex = hex;
     const col = hex ?? this.baseColorHex;
     this.softbodyMaterial.color.setHex(col);
     this.softbodyMaterial.emissive.setHex(col);
     this.coreMaterial.color.setHex(col).multiplyScalar(0.56);
     this.coreMaterial.emissive.setHex(col);
+  }
+
+  public getBodyTint(): number | null {
+    return this.currentTintHex;
+  }
+
+  public getOpacity(): number {
+    return this.baseOpacityMultiplier;
+  }
+
+  public getHatType(): CharacterHatType {
+    return this.currentHat;
+  }
+
+  public getOverheadTag(): string | null {
+    return this.currentTag;
+  }
+
+  public isBubbleVisible(): boolean {
+    return this.bubbleMesh.visible;
+  }
+
+  public getBubbleColorHex(): number {
+    return this.currentBubbleColorHex;
   }
 
   public setOpacity(alpha: number): void {
@@ -487,6 +534,7 @@ export class CharacterMesh {
   public setBubbleVisible(visible: boolean, colorHex = 0x38e8ff): void {
     this.bubbleMesh.visible = visible;
     if (visible) {
+      this.currentBubbleColorHex = colorHex;
       const mat = this.bubbleMesh.material as THREE.MeshStandardMaterial;
       mat.color.setHex(colorHex);
       mat.emissive.setHex(colorHex);
@@ -594,89 +642,51 @@ export class CharacterMesh {
     this.nametagTexture.needsUpdate = true;
   }
 
-  public setHatType(hat: CharacterHatType): void {
+  public setCosmeticHat(hat: CosmeticHatId): void {
+    if (this.cosmeticHat === hat) return;
+    this.cosmeticHat = hat;
+    this.rebuildActiveHat();
+  }
+
+  public getCosmeticHat(): CosmeticHatId {
+    return this.cosmeticHat;
+  }
+
+  /**
+   * Sets a mode-specific gameplay hat (crown, bomb, ball, boss, zombie) which temporarily
+   * overrides the player's cosmetic hat; passing 'none' restores their chosen cosmetic hat.
+   */
+  public setHatType(hat: ModeHatType): void {
+    if (this.modeHat === hat) return;
+    this.modeHat = hat;
+    this.rebuildActiveHat();
+  }
+
+  /**
+   * Directly sets the rendered hat from an authoritative network snapshot.
+   */
+  public setSnapshotHat(hat: CharacterHatType): void {
     if (this.currentHat === hat) return;
+    this.modeHat = 'none';
+    this.cosmeticHat = 'none';
+    this.applyHatMesh(hat);
+  }
+
+  private rebuildActiveHat(): void {
+    const effective: CharacterHatType = this.modeHat !== 'none' ? this.modeHat : this.cosmeticHat;
+    if (this.currentHat === effective) return;
+    this.applyHatMesh(effective);
+  }
+
+  private applyHatMesh(hat: CharacterHatType): void {
     this.currentHat = hat;
     if (this.hatObject) {
       this.hatAnchor.remove(this.hatObject);
+      disposeObject3D(this.hatObject);
       this.hatObject = null;
     }
-    if (hat === 'none') return;
-
-    const group = new THREE.Group();
-    const s = NORMAL_CHARACTER_SCALE;
-
-    if (hat === 'crown') {
-      const goldMat = new THREE.MeshStandardMaterial({
-        color: 0xffd700,
-        emissive: 0x7c5800,
-        emissiveIntensity: 0.3,
-        metalness: 0.45,
-        roughness: 0.25,
-      });
-      const band = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.42 * s, 0.38 * s, 0.26 * s, 12),
-        goldMat
-      );
-      group.add(band);
-      for (let i = 0; i < 5; i++) {
-        const angle = (i / 5) * Math.PI * 2;
-        const spike = new THREE.Mesh(new THREE.ConeGeometry(0.12 * s, 0.28 * s, 6), goldMat);
-        spike.position.set(Math.cos(angle) * 0.34 * s, 0.24 * s, Math.sin(angle) * 0.34 * s);
-        group.add(spike);
-      }
-    } else if (hat === 'bomb') {
-      const bombMat = new THREE.MeshStandardMaterial({
-        color: 0x1e222e,
-        roughness: 0.35,
-        metalness: 0.2,
-      });
-      const sphere = new THREE.Mesh(new THREE.SphereGeometry(0.45 * s, 14, 12), bombMat);
-      sphere.position.y = 0.26 * s;
-      const sparkMat = new THREE.MeshBasicMaterial({ color: 0xff4d2e });
-      const spark = new THREE.Mesh(new THREE.SphereGeometry(0.16 * s, 10, 8), sparkMat);
-      spark.position.set(0, 0.78 * s, 0);
-      spark.name = 'bomb_spark';
-      group.add(sphere, spark);
-    } else if (hat === 'ball') {
-      const ballMat = new THREE.MeshStandardMaterial({
-        color: 0xff3b30,
-        emissive: 0x550000,
-        roughness: 0.35,
-      });
-      const ball = new THREE.Mesh(new THREE.SphereGeometry(0.42 * s, 14, 12), ballMat);
-      ball.position.y = 0.26 * s;
-      group.add(ball);
-    } else if (hat === 'boss') {
-      const helmMat = new THREE.MeshStandardMaterial({
-        color: 0xffc312,
-        metalness: 0.4,
-        roughness: 0.3,
-      });
-      const hornMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.4 });
-      const cap = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.48 * s, 0.56 * s, 0.3 * s, 12),
-        helmMat
-      );
-      const hornL = new THREE.Mesh(new THREE.ConeGeometry(0.14 * s, 0.55 * s, 8), hornMat);
-      hornL.position.set(-0.52 * s, 0.24 * s, 0);
-      hornL.rotation.z = 0.55;
-      const hornR = new THREE.Mesh(new THREE.ConeGeometry(0.14 * s, 0.55 * s, 8), hornMat);
-      hornR.position.set(0.52 * s, 0.24 * s, 0);
-      hornR.rotation.z = -0.55;
-      group.add(cap, hornL, hornR);
-    } else if (hat === 'zombie') {
-      const auraMat = new THREE.MeshBasicMaterial({
-        color: 0x57ff38,
-        transparent: true,
-        opacity: 0.65,
-      });
-      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.5 * s, 0.08 * s, 8, 18), auraMat);
-      ring.rotation.x = Math.PI / 2;
-      ring.position.y = 0.2 * s;
-      group.add(ring);
-    }
-
+    const group = buildHatMesh3D(hat, NORMAL_CHARACTER_SCALE);
+    if (!group) return;
     this.hatObject = group;
     this.hatAnchor.add(group);
   }
@@ -1017,13 +1027,16 @@ export class CharacterMesh {
     this.faceGroup.rotation.x = clamp(leanZ * 0.9, -0.4, 0.4);
     this.faceGroup.rotation.z = clamp(-leanX * 0.9, -0.4, 0.4);
 
-    // Hat rides live atop Crown Node (12)
+    // Hat rides snugly on the upper dome near Crown Node (12) and tilts adorably with the jelly lean!
+    const hatOffsetY = getHatAnchorOffsetY(this.currentHat);
     this.hatAnchor.position.set(
       crownNode.wx - x,
-      crownNode.wy - y + 0.14 * sc,
+      crownNode.wy - y + hatOffsetY * sc,
       crownNode.wz - z
     );
     this.hatAnchor.rotation.y = yaw;
+    this.hatAnchor.rotation.x = clamp(leanZ * 0.65, -0.32, 0.32);
+    this.hatAnchor.rotation.z = clamp(-leanX * 0.65, -0.32, 0.32);
 
     // Periodic cute blinking + wide-eyed impact surprise!
     this.surpriseTimer = Math.max(0, this.surpriseTimer - safeDt);
@@ -1057,6 +1070,43 @@ export class CharacterMesh {
         const spark = this.hatObject.getObjectByName('bomb_spark');
         if (spark) {
           spark.scale.setScalar(0.8 + Math.sin(performance.now() * 0.025) * 0.45);
+        }
+      } else if (this.currentHat === 'propeller') {
+        const blades = this.hatObject.getObjectByName('propeller_blades');
+        if (blades) {
+          blades.rotation.y += safeDt * (9 + horizontalSpeed * 4.5 + (grounded ? 0 : 10));
+        }
+      } else if (this.currentHat === 'halo') {
+        const halo = this.hatObject.getObjectByName('halo_ring');
+        if (halo) {
+          halo.position.y = (0.42 + Math.sin(this.idlePhase * 1.6) * 0.05) * s;
+        }
+      } else if (this.currentHat === 'sprout') {
+        const sprout = this.hatObject.getObjectByName('sprout_top');
+        if (sprout) {
+          sprout.rotation.z = Math.sin(this.idlePhase * 1.8) * 0.14;
+        }
+      } else if (this.currentHat === 'ufo') {
+        const ufo = this.hatObject.getObjectByName('ufo_top');
+        if (ufo) {
+          ufo.rotation.y += safeDt * 1.8;
+          ufo.position.y = (0.42 + Math.sin(this.idlePhase * 1.7) * 0.045) * s;
+        }
+      } else if (this.currentHat === 'antenna') {
+        const ant = this.hatObject.getObjectByName('antenna_top');
+        if (ant) {
+          ant.rotation.z = Math.sin(this.idlePhase * 2.2) * 0.12;
+        }
+      } else if (this.currentHat === 'cake') {
+        const flame = this.hatObject.getObjectByName('cake_flame');
+        if (flame) {
+          const flick = 0.88 + Math.sin(this.idlePhase * 7.5) * 0.18;
+          flame.scale.set(0.95, flick, 0.95);
+        }
+      } else if (this.currentHat === 'ducky') {
+        const duck = this.hatObject.getObjectByName('ducky_top');
+        if (duck) {
+          duck.rotation.z = Math.sin(this.idlePhase * 1.6) * 0.07;
         }
       }
     }

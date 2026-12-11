@@ -1,4 +1,5 @@
-import { InputSlotType } from '../core/types';
+import { inputBindings, InputBindingsStore } from '../core/InputBindings';
+import { InputSlotType, PlayerId } from '../core/types';
 
 export interface PlayerInputFrame {
   moveX: number; // -1..1
@@ -32,8 +33,31 @@ export class InputProvider {
   private keysPressedSinceTick: Set<string> = new Set();
   private prevGamepadButtons: Map<number, boolean[]> = new Map();
   private navRepeatTimers: Map<string, number> = new Map();
+  private remoteInputs: Map<PlayerId, PlayerInputFrame> = new Map();
   private globalKeyHandlers: Set<(code: string, e: KeyboardEvent) => void> = new Set();
+  private keyCaptureHandler: ((code: string, e: KeyboardEvent) => void) | null = null;
+  private gameplaySuspended = false;
   private attached = false;
+  private readonly bindingsStore: InputBindingsStore;
+
+  constructor(bindingsStore: InputBindingsStore = inputBindings) {
+    this.bindingsStore = bindingsStore;
+  }
+
+  public setGameplaySuspended(suspended: boolean): void {
+    this.gameplaySuspended = suspended;
+    if (suspended) {
+      this.keysPressedSinceTick.clear();
+    }
+  }
+
+  public isGameplaySuspended(): boolean {
+    return this.gameplaySuspended;
+  }
+
+  public setKeyCaptureHandler(handler: ((code: string, e: KeyboardEvent) => void) | null): void {
+    this.keyCaptureHandler = handler;
+  }
 
   private readonly onKeyDownBound = (e: KeyboardEvent) => this.handleKeyDown(e);
   private readonly onKeyUpBound = (e: KeyboardEvent) => this.handleKeyUp(e);
@@ -64,6 +88,13 @@ export class InputProvider {
   }
 
   private handleKeyDown(e: KeyboardEvent): void {
+    if (this.keyCaptureHandler) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.keyCaptureHandler(e.code, e);
+      return;
+    }
+
     // Do not hijack typing inside lobby text inputs
     const tag = (e.target as HTMLElement | null)?.tagName;
     const isTextInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
@@ -73,13 +104,15 @@ export class InputProvider {
     }
 
     if (!isTextInput) {
+      const boundCodes = this.bindingsStore.getAllBoundKeyboardCodes();
       if (
         e.code === 'Space' ||
         e.code === 'ArrowUp' ||
         e.code === 'ArrowDown' ||
         e.code === 'ArrowLeft' ||
         e.code === 'ArrowRight' ||
-        e.code === 'Slash'
+        e.code === 'Slash' ||
+        boundCodes.has(e.code)
       ) {
         e.preventDefault();
       }
@@ -112,11 +145,39 @@ export class InputProvider {
     return false;
   }
 
+  public setRemoteInput(playerId: PlayerId, incoming: PlayerInputFrame): void {
+    const existing = this.remoteInputs.get(playerId);
+    const len = Math.hypot(incoming.moveX, incoming.moveZ);
+    const moveX = len > 1 ? incoming.moveX / len : incoming.moveX;
+    const moveZ = len > 1 ? incoming.moveZ / len : incoming.moveZ;
+    this.remoteInputs.set(playerId, {
+      moveX: Number.isFinite(moveX) ? moveX : 0,
+      moveZ: Number.isFinite(moveZ) ? moveZ : 0,
+      jumpHeld: Boolean(incoming.jumpHeld),
+      // Latch edge-triggered presses until consumed by fixed physics tick
+      jumpPressed: Boolean(incoming.jumpPressed || existing?.jumpPressed),
+      actionHeld: Boolean(incoming.actionHeld),
+      actionPressed: Boolean(incoming.actionPressed || existing?.actionPressed),
+    });
+  }
+
+  public clearRemoteInput(playerId: PlayerId): void {
+    this.remoteInputs.delete(playerId);
+  }
+
+  public clearAllRemoteInputs(): void {
+    this.remoteInputs.clear();
+  }
+
   /**
    * Call once after all consumers have read their frame input.
    */
   public endTick(): void {
     this.keysPressedSinceTick.clear();
+    for (const frame of this.remoteInputs.values()) {
+      frame.jumpPressed = false;
+      frame.actionPressed = false;
+    }
     if (typeof navigator !== 'undefined' && navigator.getGamepads) {
       const pads = navigator.getGamepads();
       for (let i = 0; i < pads.length; i++) {
@@ -140,7 +201,14 @@ export class InputProvider {
     return count;
   }
 
-  public pollSlot(slot: InputSlotType): PlayerInputFrame {
+  public pollSlot(slot: InputSlotType, playerId?: PlayerId): PlayerInputFrame {
+    if (slot === 'remote') {
+      const f = playerId !== undefined ? this.remoteInputs.get(playerId) : undefined;
+      return f ? { ...f } : createEmptyInputFrame();
+    }
+    if (this.gameplaySuspended) {
+      return createEmptyInputFrame();
+    }
     if (slot === 'keyboard_p1') {
       return this.pollKeyboardP1();
     }
@@ -154,47 +222,74 @@ export class InputProvider {
     return createEmptyInputFrame();
   }
 
+  /**
+   * Combined single-device local input (Keyboard P1 + P2 + Gamepad 0)
+   * used on remote /game and desktop /controller clients.
+   */
+  public pollPrimaryLocal(): PlayerInputFrame {
+    if (this.gameplaySuspended) {
+      return createEmptyInputFrame();
+    }
+    const k1 = this.pollKeyboardP1();
+    const k2 = this.pollKeyboardP2();
+    const gp = this.pollGamepad(0);
+    let moveX = k1.moveX + k2.moveX + gp.moveX;
+    let moveZ = k1.moveZ + k2.moveZ + gp.moveZ;
+    const len = Math.hypot(moveX, moveZ);
+    if (len > 1) {
+      moveX /= len;
+      moveZ /= len;
+    }
+    return {
+      moveX,
+      moveZ,
+      jumpHeld: k1.jumpHeld || k2.jumpHeld || gp.jumpHeld,
+      jumpPressed: k1.jumpPressed || k2.jumpPressed || gp.jumpPressed,
+      actionHeld: k1.actionHeld || k2.actionHeld || gp.actionHeld,
+      actionPressed: k1.actionPressed || k2.actionPressed || gp.actionPressed,
+    };
+  }
+
   private pollKeyboardP1(): PlayerInputFrame {
+    const kb = this.bindingsStore.getLiveRef().keyboardP1;
     let moveX = 0;
     let moveZ = 0;
-    if (this.keysDown.has('KeyA')) moveX -= 1;
-    if (this.keysDown.has('KeyD')) moveX += 1;
-    if (this.keysDown.has('KeyW')) moveZ -= 1;
-    if (this.keysDown.has('KeyS')) moveZ += 1;
+    if (this.keysDown.has(kb.left)) moveX -= 1;
+    if (this.keysDown.has(kb.right)) moveX += 1;
+    if (this.keysDown.has(kb.up)) moveZ -= 1;
+    if (this.keysDown.has(kb.down)) moveZ += 1;
     const len = Math.hypot(moveX, moveZ);
     if (len > 1) {
       moveX /= len;
       moveZ /= len;
     }
 
-    const jumpHeld = this.keysDown.has('Space');
-    const jumpPressed = this.keysPressedSinceTick.has('Space');
-    const actionHeld = this.keysDown.has('KeyE') || this.keysDown.has('ShiftLeft');
-    const actionPressed =
-      this.keysPressedSinceTick.has('KeyE') || this.keysPressedSinceTick.has('ShiftLeft');
+    const jumpHeld = this.keysDown.has(kb.jump);
+    const jumpPressed = this.keysPressedSinceTick.has(kb.jump);
+    const actionHeld = this.keysDown.has(kb.action);
+    const actionPressed = this.keysPressedSinceTick.has(kb.action);
 
     return { moveX, moveZ, jumpHeld, jumpPressed, actionHeld, actionPressed };
   }
 
   private pollKeyboardP2(): PlayerInputFrame {
+    const kb = this.bindingsStore.getLiveRef().keyboardP2;
     let moveX = 0;
     let moveZ = 0;
-    if (this.keysDown.has('ArrowLeft')) moveX -= 1;
-    if (this.keysDown.has('ArrowRight')) moveX += 1;
-    if (this.keysDown.has('ArrowUp')) moveZ -= 1;
-    if (this.keysDown.has('ArrowDown')) moveZ += 1;
+    if (this.keysDown.has(kb.left)) moveX -= 1;
+    if (this.keysDown.has(kb.right)) moveX += 1;
+    if (this.keysDown.has(kb.up)) moveZ -= 1;
+    if (this.keysDown.has(kb.down)) moveZ += 1;
     const len = Math.hypot(moveX, moveZ);
     if (len > 1) {
       moveX /= len;
       moveZ /= len;
     }
 
-    const jumpHeld = this.keysDown.has('Slash') || this.keysDown.has('ControlRight');
-    const jumpPressed =
-      this.keysPressedSinceTick.has('Slash') || this.keysPressedSinceTick.has('ControlRight');
-    const actionHeld = this.keysDown.has('ShiftRight') || this.keysDown.has('Enter');
-    const actionPressed =
-      this.keysPressedSinceTick.has('ShiftRight') || this.keysPressedSinceTick.has('Enter');
+    const jumpHeld = this.keysDown.has(kb.jump);
+    const jumpPressed = this.keysPressedSinceTick.has(kb.jump);
+    const actionHeld = this.keysDown.has(kb.action);
+    const actionPressed = this.keysPressedSinceTick.has(kb.action);
 
     return { moveX, moveZ, jumpHeld, jumpPressed, actionHeld, actionPressed };
   }
@@ -207,11 +302,14 @@ export class InputProvider {
     const pad = pads[index];
     if (!pad || !pad.connected) return createEmptyInputFrame();
 
+    const gp = this.bindingsStore.getLiveRef().gamepad;
     const prev = this.prevGamepadButtons.get(index) ?? [];
     const deadzone = 0.22;
 
-    let moveX = Math.abs(pad.axes[0] ?? 0) > deadzone ? pad.axes[0] : 0;
-    let moveZ = Math.abs(pad.axes[1] ?? 0) > deadzone ? pad.axes[1] : 0;
+    const axisXIdx = gp.stick === 'right' ? 2 : 0;
+    const axisYIdx = gp.stick === 'right' ? 3 : 1;
+    let moveX = Math.abs(pad.axes[axisXIdx] ?? 0) > deadzone ? pad.axes[axisXIdx] : 0;
+    let moveZ = Math.abs(pad.axes[axisYIdx] ?? 0) > deadzone ? pad.axes[axisYIdx] : 0;
 
     // D-Pad override
     if (pad.buttons[14]?.pressed) moveX = -1;
@@ -225,18 +323,52 @@ export class InputProvider {
       moveZ /= len;
     }
 
-    const jumpHeld = Boolean(pad.buttons[0]?.pressed);
-    const jumpPressed = jumpHeld && !prev[0];
+    const jumpBtn = gp.jump;
+    const actionBtn = gp.action;
+    const jumpHeld = Boolean(pad.buttons[jumpBtn]?.pressed);
+    const jumpPressed = jumpHeld && !prev[jumpBtn];
 
-    const actionHeld = Boolean(
-      pad.buttons[2]?.pressed || pad.buttons[1]?.pressed || pad.buttons[5]?.pressed
-    );
-    const actionPressed =
-      (Boolean(pad.buttons[2]?.pressed) && !prev[2]) ||
-      (Boolean(pad.buttons[1]?.pressed) && !prev[1]) ||
-      (Boolean(pad.buttons[5]?.pressed) && !prev[5]);
+    const actionHeld = Boolean(pad.buttons[actionBtn]?.pressed);
+    const actionPressed = actionHeld && !prev[actionBtn];
 
     return { moveX, moveZ, jumpHeld, jumpPressed, actionHeld, actionPressed };
+  }
+
+  /**
+   * Checks whether any connected gamepad just pressed its bound Pause button this frame.
+   */
+  public isGamepadPauseNewlyPressed(): boolean {
+    if (typeof navigator === 'undefined' || !navigator.getGamepads) return false;
+    const pauseIdx = this.bindingsStore.getLiveRef().gamepad.pause;
+    const pads = navigator.getGamepads();
+    for (let i = 0; i < pads.length; i++) {
+      const pad = pads[i];
+      if (!pad || !pad.connected) continue;
+      const prev = this.prevGamepadButtons.get(i) ?? [];
+      if (Boolean(pad.buttons[pauseIdx]?.pressed) && !prev[pauseIdx]) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Returns the first newly-pressed button index across connected gamepads (for rebinding).
+   */
+  public getNewlyPressedGamepadButton(): number | null {
+    if (typeof navigator === 'undefined' || !navigator.getGamepads) return null;
+    const pads = navigator.getGamepads();
+    for (let i = 0; i < pads.length; i++) {
+      const pad = pads[i];
+      if (!pad || !pad.connected) continue;
+      const prev = this.prevGamepadButtons.get(i) ?? [];
+      for (let b = 0; b < pad.buttons.length; b++) {
+        if (Boolean(pad.buttons[b]?.pressed) && !prev[b]) {
+          return b;
+        }
+      }
+    }
+    return null;
   }
 
   /**

@@ -4,7 +4,8 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { ArenaCamera } from '../src/arena/ArenaCamera';
 import { AudioManager } from '../src/core/AudioManager';
 import { contentRegistry } from '../src/core/ContentRegistry';
-import { PlayerId, PlayerSlotConfig } from '../src/core/types';
+import { getArenaScaleForPlayerCount } from '../src/core/MatchSettings';
+import { MAX_PLAYERS, PlayerId, PlayerSlotConfig, SLIME_COLORS } from '../src/core/types';
 import {
   FIXED_PHYSICS_DT,
   GENTLE_BUMP_FORCE,
@@ -113,6 +114,50 @@ describe('Rapier3D Physics, Core Game-Feel Invariants & Full Content Smoke Suite
     rc.stepFixed(FIXED_PHYSICS_DT, makeInputs({ 0: { moveX: -1, jumpPressed: true, jumpHeld: true } }));
     expect(p0.getVelocity().y).toBeGreaterThan(vyBeforeAirJump + 2.5);
     rc.dispose();
+
+    // 1b. Bot falling off cliff edge MUST NOT infinitely jump / wall-climb in mid-air (same 1 air-jump limit as humans!)
+    const botScene = new THREE.Scene();
+    const botCam = new ArenaCamera(16 / 9);
+    const botAudio = new AudioManager();
+    botAudio.setMuted(true);
+    const rcBot = new RoundController(RAPIER, botScene, botCam, botAudio, {
+      modeMeta: contentRegistry.getMode('sumo_knockout')!,
+      mapMeta: contentRegistry.getMap('floating_courtyard')!,
+      cardDefs: [],
+      playerSlots: [
+        { id: 0, name: 'Human', input: 'keyboard_p1' },
+        { id: 1, name: 'TestBot', input: 'bot' },
+      ],
+      roundDuration: 40,
+      isFinalRound: false,
+      doubleFinalRoundPoints: true,
+      isSuddenDeath: false,
+    });
+    rcBot.introTimer = 0;
+    const bot = rcBot.players[1];
+    // Place bot below the arena lip scraping the vertical cliff side while falling downward
+    // (1 fair double-jump cannot clear the lip; any infinite-jump or wall-climb bug would spike >1 times!)
+    bot.setPosition(7.96, -2.5, 0);
+    bot.setVelocity(0.5, -2.0, 0);
+    let midAirJumpSpikes = 0;
+    let prevVy = -2.0;
+    for (let i = 0; i < 140; i++) {
+      const botInput = bot.botBrain.computeInput(bot, rcBot.ctx, 'sumo_knockout', FIXED_PHYSICS_DT);
+      const inputs = new Map<PlayerId, PlayerInputFrame>([
+        [0, createEmptyInputFrame()],
+        [1, botInput],
+      ]);
+      rcBot.stepFixed(FIXED_PHYSICS_DT, inputs);
+      if (!bot.alive) break;
+      const curVy = bot.getVelocity().y;
+      if (curVy - prevVy > 3.0) {
+        midAirJumpSpikes++;
+      }
+      prevVy = curVy;
+    }
+    expect(midAirJumpSpikes).toBeLessThanOrEqual(1);
+    expect(bot.alive).toBe(false);
+    rcBot.dispose();
 
     // 2. Dash Mines card in Move+Jump mode unlocks ACTION: MINE, drops mine, still ZERO dash!
     const { rc: rcMine } = createTestRound('sumo_knockout', 'floating_courtyard', ['dash_mines']);
@@ -250,5 +295,78 @@ describe('Rapier3D Physics, Core Game-Feel Invariants & Full Content Smoke Suite
       expect(rc.entities.getActiveEntityCount()).toBe(0);
       expect(scene.children.length).toBe(0);
     });
+  });
+
+  it('supports up to 16 players with dynamic map scaling tiers (>4, >8, >=12) and 16 distinct spawn points', () => {
+    expect(MAX_PLAYERS).toBe(16);
+    expect(SLIME_COLORS.length).toBe(16);
+
+    expect(getArenaScaleForPlayerCount(2)).toBe(1.0);
+    expect(getArenaScaleForPlayerCount(4)).toBe(1.0);
+    expect(getArenaScaleForPlayerCount(5)).toBeGreaterThan(1.0);
+    expect(getArenaScaleForPlayerCount(8)).toBe(getArenaScaleForPlayerCount(5));
+    expect(getArenaScaleForPlayerCount(9)).toBeGreaterThan(getArenaScaleForPlayerCount(8));
+    expect(getArenaScaleForPlayerCount(11)).toBe(getArenaScaleForPlayerCount(9));
+    expect(getArenaScaleForPlayerCount(12)).toBeGreaterThan(getArenaScaleForPlayerCount(11));
+    expect(getArenaScaleForPlayerCount(16)).toBe(getArenaScaleForPlayerCount(12));
+
+    const slots16: PlayerSlotConfig[] = Array.from({ length: 16 }, (_, i) => ({
+      id: i,
+      name: `P${i + 1}`,
+      input: 'bot',
+      colorIndex: i,
+    }));
+
+    const scene = new THREE.Scene();
+    const camera = new ArenaCamera(16 / 9);
+    const audio = new AudioManager();
+    audio.setMuted(true);
+
+    const rc = new RoundController(RAPIER, scene, camera, audio, {
+      modeMeta: contentRegistry.getMode('sumo_knockout')!,
+      mapMeta: contentRegistry.getMap('floating_courtyard')!,
+      cardDefs: [],
+      playerSlots: slots16,
+      roundDuration: 40,
+      isFinalRound: false,
+      doubleFinalRoundPoints: true,
+      isSuddenDeath: false,
+    });
+    rc.introTimer = 0;
+
+    expect(rc.players.length).toBe(16);
+    expect(rc.arena.arenaScale).toBeCloseTo(1.9, 2);
+    expect(rc.arena.halfExtent).toBeCloseTo(7.5 * 1.9, 2);
+    expect(rc.arena.spawnPoints.length).toBeGreaterThanOrEqual(16);
+
+    const emptyInputs = new Map<PlayerId, PlayerInputFrame>();
+    for (let i = 0; i < 16; i++) emptyInputs.set(i, createEmptyInputFrame());
+    for (let tick = 0; tick < 10; tick++) {
+      rc.stepFixed(FIXED_PHYSICS_DT, emptyInputs);
+    }
+    const snap = rc.exportWorldSnapshot(1, 'ROUND_ACTIVE');
+    expect(snap.players.length).toBe(16);
+    rc.dispose();
+  });
+
+  it('smoothly climbs up a ledge when a slime is hanging at eye level on a platform edge', () => {
+    const { rc } = createTestRound('sumo_knockout', 'floating_courtyard', []);
+    const p0 = rc.players[0];
+    // Arena deck edge is at x = 7.5, top surface at y = 0.
+    // Place slime just outside edge at x = 7.96, y = -0.08 (feet at -0.58, eyes peeking above y = 0!)
+    p0.setPosition(7.96, -0.08, 0);
+    p0.setVelocity(0, 0, 0);
+
+    // Push inward toward the deck (-X) WITHOUT pressing Jump
+    for (let tick = 0; tick < 60; tick++) {
+      rc.stepFixed(FIXED_PHYSICS_DT, makeInputs({ 0: { moveX: -1 } }));
+    }
+
+    const endPos = p0.getPosition();
+    expect(p0.alive).toBe(true);
+    // Must have climbed smoothly onto the deck (x < 7.35 and center y >= 0.42 -> feet on y = 0!)
+    expect(endPos.x).toBeLessThan(7.35);
+    expect(endPos.y).toBeGreaterThanOrEqual(0.42);
+    rc.dispose();
   });
 });

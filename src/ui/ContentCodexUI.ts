@@ -1,3 +1,14 @@
+import {
+  localizeActionLabel,
+  localizeCardDesc,
+  localizeCardName,
+  localizeCategory,
+  localizeMapDesc,
+  localizeMapName,
+  localizeModeDesc,
+  localizeModeName,
+} from '../core/contentI18n';
+import { getLanguage, t } from '../core/i18n';
 import { CodexItemKind } from '../core/CodexPreferences';
 import {
   CHAOS_CATEGORY_COLORS,
@@ -52,24 +63,24 @@ export class ContentCodexUI {
         <div class="codex-shell">
           <div class="codex-header">
             <div style="display:flex; align-items:center; gap:12px;">
-              <button class="btn btn-sm btn-white" data-act="back">MENU</button>
-              <h2 style="margin:0; font-size:24px; font-weight:900;">CHAOS CODEX</h2>
+              <button class="btn btn-sm btn-white" data-act="back">${t('codex.back')}</button>
+              <h2 style="margin:0; font-size:24px; font-weight:900;">${t('codex.title')}</h2>
             </div>
 
             <div class="codex-tabs">
               <button class="tab-btn ${this.activeTab === 'modes' ? 'active' : ''}" data-tab="modes">
-                GAME MODES (${likedModes}/${reg.modes.length})
+                ${t('codex.modes', { liked: likedModes, total: reg.modes.length })}
               </button>
               <button class="tab-btn ${this.activeTab === 'maps' ? 'active' : ''}" data-tab="maps">
-                ARENA MAPS (${likedMaps}/${reg.maps.length})
+                ${t('codex.maps', { liked: likedMaps, total: reg.maps.length })}
               </button>
               <button class="tab-btn ${this.activeTab === 'cards' ? 'active' : ''}" data-tab="cards">
-                CHAOS CARDS (${likedCards}/${reg.cards.length})
+                ${t('codex.cards', { liked: likedCards, total: reg.cards.length })}
               </button>
             </div>
 
             <div class="codex-profile-bar">
-              <span style="font-size:12px; font-weight:900; color:var(--ink-muted);">PROFILE:</span>
+              <span style="font-size:12px; font-weight:900; color:var(--ink-muted);">${t('codex.profile')}</span>
               ${PLAYER_PALETTES.map(
                 (p) => `
                   <button
@@ -84,11 +95,11 @@ export class ContentCodexUI {
 
           <div class="codex-header" style="padding:10px 16px;">
             <div class="codex-filter-bar">
-              <button class="btn btn-sm btn-pink" data-act="like-all">LIKE ALL</button>
-              <button class="btn btn-sm btn-white" data-act="clear-tab">CLEAR TAB</button>
-              <button class="btn btn-sm btn-purple" data-act="copy-all">COPY TO ALL PLAYERS</button>
+              <button class="btn btn-sm btn-pink" data-act="like-all">${t('codex.likeAll')}</button>
+              <button class="btn btn-sm btn-white" data-act="clear-tab">${t('codex.clearTab')}</button>
+              <button class="btn btn-sm btn-purple" data-act="copy-all">${t('codex.copyAll')}</button>
               <button class="btn btn-sm ${this.showLikedOnly ? 'btn-gold' : 'btn-white'}" data-act="toggle-filter">
-                SHOW: ${this.showLikedOnly ? 'LIKED ONLY' : 'ALL'}
+                ${this.showLikedOnly ? t('codex.showLiked') : t('codex.showAll')}
               </button>
             </div>
 
@@ -100,15 +111,15 @@ export class ContentCodexUI {
                         <button
                           class="btn btn-sm ${this.cardCategory === cat ? 'btn-dark' : 'btn-white'}"
                           data-cat="${cat}"
-                        >${cat}</button>
+                        >${localizeCategory(cat)}</button>
                       `
                     ).join('')}
                   </div>`
                 : `<div style="font-size:12px; font-weight:800; color:var(--ink-muted);">
                     ${
                       this.activeTab === 'maps'
-                        ? 'Hover any 3D diorama to spin faster · Liked maps rotate during matches'
-                        : 'Personal liked pools strictly filter Mode Vote & 5-Card Chaos Drafts'
+                        ? t('codex.mapsHint')
+                        : t('codex.modesHint')
                     }
                   </div>`
             }
@@ -235,28 +246,28 @@ export class ContentCodexUI {
       const list = reg.modes.filter(
         (m) => !this.showLikedOnly || codex.isLiked(this.activeProfile, 'modes', m.id)
       );
+      const isEn = getLanguage() === 'en';
       return list
         .map((m) => {
           const liked = codex.isLiked(this.activeProfile, 'modes', m.id);
-          const actionText = m.actionSpec ? `ACTION: ${m.actionSpec.label}` : 'MOVE + JUMP';
+          const actionText = m.actionSpec ? localizeActionLabel(m.actionSpec.label) : t('vote.moveJump');
           return `
             <div class="showcase-card ${liked ? '' : 'unliked'}">
               <div class="showcase-top">
                 <div class="svg-badge" style="background:${m.accentColor};">${getModeIconSvg(m.id)}</div>
                 <div>
-                  <h3 class="card-title">${m.name}</h3>
+                  <h3 class="card-title">${localizeModeName(m)}</h3>
                   <div class="tag-row" style="margin-top:4px;">
                     <span class="mini-pill" style="background:${m.actionSpec ? '#FFB703' : '#E2F8EE'};">${actionText}</span>
-                    ${m.showStandings ? `<span class="mini-pill" style="background:#D8F3FF;">LIVE SCORE</span>` : ''}
                   </div>
                 </div>
               </div>
-              <p class="card-desc">${m.description}<br/><span style="color:var(--ink);">${m.rulesSummary}</span></p>
+              <p class="card-desc">${localizeModeDesc(m)}${isEn ? `<br/><span style="color:var(--ink);">${m.rulesSummary}</span>` : ''}</p>
               <div class="card-actions-row">
                 <button class="like-toggle ${liked ? 'liked' : 'off'}" data-toggle-like="${m.id}">
-                  ${liked ? 'LIKED' : 'OFF'}
+                  ${liked ? t('codex.liked') : t('codex.off')}
                 </button>
-                <button class="btn btn-sm btn-green" data-try-mode="${m.id}">TEST LIVE →</button>
+                <button class="btn btn-sm btn-green" data-try-mode="${m.id}">${t('codex.tryMode')}</button>
               </div>
             </div>
           `;
@@ -275,18 +286,15 @@ export class ContentCodexUI {
             <div class="showcase-card ${liked ? '' : 'unliked'}">
               <div class="diorama-viewport" data-diorama-map="${m.id}"></div>
               <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
-                <h3 class="card-title">${m.name}</h3>
-                <span class="mini-pill" style="background:${m.accentColor}; color:#fff;">3D LIVE</span>
+                <h3 class="card-title">${localizeMapName(m)}</h3>
+                <span class="mini-pill" style="background:${m.accentColor}; color:#fff;">3D</span>
               </div>
-              <p class="card-desc">${m.description}</p>
-              <div class="tag-row">
-                ${m.features.map((f) => `<span class="mini-pill">${f}</span>`).join('')}
-              </div>
+              <p class="card-desc">${localizeMapDesc(m)}</p>
               <div class="card-actions-row">
                 <button class="like-toggle ${liked ? 'liked' : 'off'}" data-toggle-like="${m.id}">
-                  ${liked ? 'LIKED' : 'OFF'}
+                  ${liked ? t('codex.liked') : t('codex.off')}
                 </button>
-                <button class="btn btn-sm btn-cyan" data-try-map="${m.id}">EXPLORE →</button>
+                <button class="btn btn-sm btn-cyan" data-try-map="${m.id}">${t('codex.tryMap')}</button>
               </div>
             </div>
           `;
@@ -312,27 +320,18 @@ export class ContentCodexUI {
               <div class="svg-badge" style="background:${catStyle.bg}; color:${catStyle.text};">${getCardIconSvg(c.id)}</div>
               <div style="flex:1;">
                 <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
-                  <span class="mini-pill" style="background:${catStyle.bg}; color:${catStyle.text};">${c.category}</span>
+                  <span class="mini-pill" style="background:${catStyle.bg}; color:${catStyle.text};">${localizeCategory(c.category)}</span>
                   <span style="font-weight:900; font-size:12px; color:var(--ink-muted);">${num}</span>
                 </div>
-                <h3 class="card-title" style="margin-top:4px;">${c.name}</h3>
+                <h3 class="card-title" style="margin-top:4px;">${localizeCardName(c)}</h3>
               </div>
             </div>
-            <p class="card-desc">${c.description}</p>
-            <div class="tag-row">
-              ${
-                c.conflictTags.length > 0
-                  ? c.conflictTags
-                      .map((t) => `<span class="mini-pill" style="background:#FFE3E6;">EXCLUDES ${t}</span>`)
-                      .join('')
-                  : `<span class="mini-pill" style="background:#E6FAF0;">STACKS FREELY</span>`
-              }
-            </div>
+            <p class="card-desc">${localizeCardDesc(c)}</p>
             <div class="card-actions-row">
               <button class="like-toggle ${liked ? 'liked' : 'off'}" data-toggle-like="${c.id}">
-                ${liked ? 'LIKED' : 'OFF'}
+                ${liked ? t('codex.liked') : t('codex.off')}
               </button>
-              <button class="btn btn-sm btn-gold" data-try-card="${c.id}">TRY →</button>
+              <button class="btn btn-sm btn-gold" data-try-card="${c.id}">${t('codex.tryCard')}</button>
             </div>
           </div>
         `;

@@ -1,3 +1,10 @@
+import {
+  localizeCardName,
+  localizeCategory,
+  localizeMapName,
+  localizeModeName,
+} from '../core/contentI18n';
+import { t } from '../core/i18n';
 import { CHAOS_CATEGORY_COLORS, ChaosCategory } from '../core/types';
 import { MatchManager } from '../match/MatchManager';
 
@@ -59,29 +66,29 @@ export class DevPanel {
     this.container.innerHTML = `
       <div class="dev-drawer">
         <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
-          <h3 style="margin:0; font-size:20px; font-weight:900;">DEV SANDBOX (F1)</h3>
-          <button class="btn btn-sm btn-coral" data-dev="close">CLOSE</button>
+          <h3 style="margin:0; font-size:20px; font-weight:900;">${t('menu.devSandbox')}</h3>
+          <button class="btn btn-sm btn-coral" data-dev="close">${t('pause.close')}</button>
         </div>
 
         <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
           <div>
-            <label style="font-size:11px; font-weight:900; display:block; margin-bottom:3px;">GAME MODE (20)</label>
+            <label style="font-size:11px; font-weight:900; display:block; margin-bottom:3px;">${t('lobby.modePool').toUpperCase()} (20)</label>
             <select class="lobby-select" data-dev="mode">
               ${reg.modes
                 .map(
                   (m) =>
-                    `<option value="${m.id}" ${m.id === this.selectedModeId ? 'selected' : ''}>${m.name}</option>`
+                    `<option value="${m.id}" ${m.id === this.selectedModeId ? 'selected' : ''}>${localizeModeName(m)}</option>`
                 )
                 .join('')}
             </select>
           </div>
           <div>
-            <label style="font-size:11px; font-weight:900; display:block; margin-bottom:3px;">ARENA MAP (12)</label>
+            <label style="font-size:11px; font-weight:900; display:block; margin-bottom:3px;">${t('lobby.mapPool').toUpperCase()} (12)</label>
             <select class="lobby-select" data-dev="map">
               ${reg.maps
                 .map(
                   (m) =>
-                    `<option value="${m.id}" ${m.id === this.selectedMapId ? 'selected' : ''}>${m.name}</option>`
+                    `<option value="${m.id}" ${m.id === this.selectedMapId ? 'selected' : ''}>${localizeMapName(m)}</option>`
                 )
                 .join('')}
             </select>
@@ -89,8 +96,8 @@ export class DevPanel {
         </div>
 
         <div style="display:flex; align-items:center; justify-content:space-between;">
-          <span style="font-size:12px; font-weight:900;">CHAOS CARDS (${this.selectedCardIds.size}/40 ACTIVE)</span>
-          <button class="btn btn-sm btn-white" data-dev="clear-cards">RESET CARDS</button>
+          <span style="font-size:12px; font-weight:900;">${t('draft.stackLabel', { count: this.selectedCardIds.size })}</span>
+          <button class="btn btn-sm btn-white" data-dev="clear-cards">${t('settings.resetProfile')}</button>
         </div>
 
         <div class="tag-row">
@@ -100,7 +107,7 @@ export class DevPanel {
                 class="btn btn-sm ${this.categoryFilter === cat ? 'btn-dark' : 'btn-white'}"
                 style="padding:4px 8px; font-size:10px;"
                 data-dev-cat="${cat}"
-              >${cat}</button>
+              >${localizeCategory(cat)}</button>
             `
           ).join('')}
         </div>
@@ -113,7 +120,7 @@ export class DevPanel {
               return `
                 <button class="dev-card-chip ${active ? 'active' : ''}" data-dev-card="${c.id}">
                   <span style="width:10px; height:10px; border-radius:99px; background:${cs.bg}; border:1.5px solid var(--border); flex-shrink:0;"></span>
-                  <span>#${c.number} ${c.name}</span>
+                  <span>#${c.number} ${localizeCardName(c)}</span>
                 </button>
               `;
             })
@@ -121,8 +128,8 @@ export class DevPanel {
         </div>
 
         <div style="display:flex; gap:8px;">
-          <button class="btn btn-green" style="flex:1;" data-dev="launch">LAUNCH SANDBOX</button>
-          <button class="btn btn-cyan" data-dev="restart">RESTART</button>
+          <button class="btn btn-green" style="flex:1;" data-dev="launch">${t('lobby.startMatch')}</button>
+          <button class="btn btn-cyan" data-dev="restart">${t('summary.playAgain')}</button>
         </div>
       </div>
     `;

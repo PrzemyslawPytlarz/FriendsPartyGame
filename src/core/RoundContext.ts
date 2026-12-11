@@ -38,6 +38,7 @@ export interface PlayerRuntimeView {
   setScaleMultiplier(scale: number): void;
   setBodyTint(hex: number | null): void;
   setOverheadTag(text: string | null): void;
+  getOverheadTag(): string | null;
 }
 
 export interface GridTileInfo {

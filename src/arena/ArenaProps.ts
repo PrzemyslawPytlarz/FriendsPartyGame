@@ -122,7 +122,7 @@ export class MovingPlatform {
   public readonly phase: number;
 
   private elapsed = 0;
-  private currentPos: Vec3Like;
+  public currentPos: Vec3Like;
   private velocity: Vec3Like = { x: 0, y: 0, z: 0 };
 
   constructor(opts: {

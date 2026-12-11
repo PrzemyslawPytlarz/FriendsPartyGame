@@ -1,4 +1,12 @@
-import { CHAOS_CATEGORY_COLORS, PLAYER_PALETTES } from '../core/types';
+import { localizeActionLabel, localizeCardName, localizeModeName } from '../core/contentI18n';
+import { t } from '../core/i18n';
+import {
+  formatGamepadButton,
+  formatKeyCode,
+  formatMoveKeysSummary,
+  inputBindings,
+} from '../core/InputBindings';
+import { CHAOS_CATEGORY_COLORS, getSlotPalette } from '../core/types';
 import { MatchManager } from '../match/MatchManager';
 
 const RANK_LABELS = ['1ST', '2ND', '3RD', '4TH'];
@@ -24,9 +32,9 @@ export class RoundHUD {
     const activeCards = this.match.draftManager.getActiveCards();
 
     const roundLabel = this.match.isSandboxMode
-      ? 'SANDBOX'
+      ? t('hud.sandbox')
       : this.match.isSuddenDeath
-        ? 'SUDDEN DEATH'
+        ? t('hud.suddenDeath')
         : `R${this.match.currentRoundIndex}/${this.match.totalPlannedRounds}`;
 
     const timerSec = Math.ceil(rc.ctx.timeRemaining);
@@ -48,8 +56,8 @@ export class RoundHUD {
           <div style="display:flex; justify-content:center; gap:8px; margin-top:12px; flex-wrap:wrap;">
             ${outcome.placements
               .map((pl) => {
-                const pal = PLAYER_PALETTES[pl.playerId];
                 const slot = this.match.settings.players[pl.playerId];
+                const pal = getSlotPalette(slot, pl.playerId);
                 return `<span class="mini-pill" style="background:${pal.css}; color:#fff; font-size:13px; padding:4px 10px;">
                   #${pl.rank} ${slot.name} ${pl.pointsAwarded > 0 ? `+${pl.pointsAwarded} PTS` : ''}
                 </span>`;
@@ -105,9 +113,10 @@ export class RoundHUD {
     }
 
     // Conditional compact Action pill (zero excess words!)
-    const actionPillHtml = hud.actionLabel
+    const localizedAction = hud.actionLabel ? localizeActionLabel(hud.actionLabel) : null;
+    const actionPillHtml = localizedAction
       ? `<div class="hud-action-pill">
-          ${hud.actionLabel}
+          ${localizedAction}
           ${
             hud.actionCooldownRatio > 0.02
               ? `<span style="margin-left:6px; font-size:15px; opacity:0.85;">${Math.round((1 - hud.actionCooldownRatio) * 100)}%</span>`
@@ -116,36 +125,77 @@ export class RoundHUD {
         </div>`
       : '';
 
+    // Compact mode-aware controls hint for bottom-left corner (reflects live custom bindings)
+    const localHumans = this.match
+      .getActiveSlots()
+      .filter((s) => s.input !== 'bot' && s.input !== 'remote');
+    const primaryInput = localHumans[0]?.input;
+    const bindings = inputBindings.getLiveRef();
+    let moveKey: string;
+    let jumpKey: string;
+    let actionKey: string;
+    if (primaryInput?.startsWith('gamepad_')) {
+      moveKey = bindings.gamepad.stick === 'right' ? 'R-STICK' : 'L-STICK';
+      jumpKey = formatGamepadButton(bindings.gamepad.jump);
+      actionKey = formatGamepadButton(bindings.gamepad.action);
+    } else if (primaryInput === 'keyboard_p2') {
+      moveKey = formatMoveKeysSummary(bindings.keyboardP2);
+      jumpKey = formatKeyCode(bindings.keyboardP2.jump);
+      actionKey = formatKeyCode(bindings.keyboardP2.action);
+    } else {
+      moveKey = formatMoveKeysSummary(bindings.keyboardP1);
+      jumpKey = formatKeyCode(bindings.keyboardP1.jump);
+      actionKey = formatKeyCode(bindings.keyboardP1.action);
+    }
+    const activePlayer = localHumans[0]
+      ? rc.players.find((p) => p.id === localHumans[0].id)
+      : undefined;
+    const controlsParts: string[] = [];
+    if (localHumans.length > 0) {
+      if (activePlayer?.role === 'pilot') {
+        controlsParts.push(`<kbd>${moveKey}</kbd> ${t('hud.aim')}`);
+      } else {
+        controlsParts.push(`<kbd>${moveKey}</kbd> ${t('hud.move')}`);
+        if (!activePlayer || activePlayer.stats.canJump) {
+          controlsParts.push(`<kbd>${jumpKey}</kbd> ${t('hud.jump')}`);
+        }
+      }
+      if (localizedAction) {
+        controlsParts.push(`<kbd>${actionKey}</kbd> ${localizedAction}`);
+      }
+      controlsParts.push(`<kbd>ESC</kbd> ${t('hud.pause')}`);
+    }
+    const controlsHintHtml =
+      controlsParts.length > 0
+        ? `<div class="hud-controls-hint">${controlsParts.join('<span class="hud-ctrl-sep">·</span>')}</div>`
+        : '';
+
     const html = `
       <div class="hud-layer">
         <div class="hud-top-bar">
           <div class="hud-sticker-group">
             <div class="hud-sticker" style="background:#FFB703;">${roundLabel}</div>
-            <div class="hud-sticker" style="background:${mode.accentColor}; color:#fff;">${mode.name}</div>
+            <div class="hud-sticker" style="background:${mode.accentColor}; color:#fff;">${localizeModeName(mode)}</div>
             ${actionPillHtml}
           </div>
-
-          <div class="hud-timer ${timerUrgent ? 'urgent' : ''}">${timerSec}</div>
 
           <div class="hud-cards-strip">
             ${activeCards
               .map((c) => {
                 const cs = CHAOS_CATEGORY_COLORS[c.category];
-                return `<span class="chaos-mini-pill" style="background:${cs.bg}; color:${cs.text};">${c.name}</span>`;
+                return `<span class="chaos-mini-pill" style="background:${cs.bg}; color:${cs.text};">${localizeCardName(c)}</span>`;
               })
               .join('')}
           </div>
         </div>
 
+        <div class="hud-timer ${timerUrgent ? 'urgent' : ''}">${timerSec}</div>
+
         <div class="hud-top-events">
           ${hud.modeStatusText ? `<div class="hud-mode-status">${hud.modeStatusText}</div>` : ''}
           ${topEventToastHtml}
         </div>
-        ${
-          this.match.isSandboxMode
-            ? `<button class="btn btn-sm btn-white hud-sandbox-exit" data-hud-exit>MENU</button>`
-            : ''
-        }
+        ${controlsHintHtml}
         ${standingsHtml}
         ${centerOverlayHtml}
       </div>
@@ -155,10 +205,5 @@ export class RoundHUD {
     if (html === this.lastMarkupKey) return;
     this.lastMarkupKey = html;
     container.innerHTML = html;
-
-    container.querySelector('[data-hud-exit]')?.addEventListener('click', () => {
-      this.match.audio.playUiClick();
-      this.match.goToMainMenu();
-    });
   }
 }

@@ -20,7 +20,7 @@ export class LaserCommanderMode extends BaseGameMode {
     showStandings: false,
     gridType: 'none',
     allowRespawn: false,
-    accentColor: '#FF2E63',
+    accentColor: '#2B3A67',
     create: () => new LaserCommanderMode(),
   };
 
@@ -97,6 +97,7 @@ export class LaserCommanderMode extends BaseGameMode {
     this.beamZ = Math.max(-maxR, Math.min(maxR, this.beamZ));
     ctx.modeData.beamX = this.beamX;
     ctx.modeData.beamZ = this.beamZ;
+    ctx.modeData.beamOvercharged = this.overchargeTimer > 0;
 
     const beamRadius = this.overchargeTimer > 0 ? 1.25 : 0.72;
     if (this.beamMesh && this.impactRing) {
@@ -173,7 +174,7 @@ export class LaserDiscoMode extends BaseGameMode {
     showStandings: false,
     gridType: 'none',
     allowRespawn: false,
-    accentColor: '#FF2E93',
+    accentColor: '#2B3A67',
     create: () => new LaserDiscoMode(),
   };
 
@@ -196,11 +197,12 @@ export class LaserDiscoMode extends BaseGameMode {
     this.discoGroup.add(hub);
 
     // 2 perpendicular sweeping laser beams at knee/waist height (y = 0.55)
+    const beamLen = ctx.arena.halfExtent * 2.26;
     const beamMat = new THREE.MeshBasicMaterial({ color: 0xff1e7a });
-    const beam1 = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.14, 17, 10), beamMat);
+    const beam1 = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.14, beamLen, 10), beamMat);
     beam1.rotation.z = Math.PI / 2;
     beam1.position.y = 0.52;
-    const beam2 = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.14, 17, 10), beamMat);
+    const beam2 = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.14, beamLen, 10), beamMat);
     beam2.rotation.x = Math.PI / 2;
     beam2.position.y = 0.52;
     this.discoGroup.add(beam1, beam2);
@@ -233,8 +235,9 @@ export class LaserDiscoMode extends BaseGameMode {
       if (pos.y > 1.28) continue;
       const lx = pos.x * c - pos.z * s;
       const lz = pos.x * s + pos.z * c;
-      const hitBeam1 = Math.abs(lz) < 0.42 && Math.abs(lx) < 8.5;
-      const hitBeam2 = Math.abs(lx) < 0.42 && Math.abs(lz) < 8.5;
+      const beamHalf = ctx.arena.halfExtent * 1.13;
+      const hitBeam1 = Math.abs(lz) < 0.42 && Math.abs(lx) < beamHalf;
+      const hitBeam2 = Math.abs(lx) < 0.42 && Math.abs(lz) < beamHalf;
       if (hitBeam1 || hitBeam2) {
         ctx.eliminatePlayer(p.id, null, 'Disco Laser');
       }
@@ -281,7 +284,7 @@ export class MeteorShowerMode extends BaseGameMode {
     showStandings: false,
     gridType: 'none',
     allowRespawn: false,
-    accentColor: '#FF6B35',
+    accentColor: '#2B3A67',
     create: () => new MeteorShowerMode(),
   };
 
@@ -331,7 +334,7 @@ export class FloorIsLavaMode extends BaseGameMode {
     showStandings: false,
     gridType: 'none',
     allowRespawn: false,
-    accentColor: '#FF4500',
+    accentColor: '#2B3A67',
     create: () => new FloorIsLavaMode(),
   };
 
@@ -417,7 +420,7 @@ export class RedLightGreenLightMode extends BaseGameMode {
     showStandings: false,
     gridType: 'none',
     allowRespawn: false,
-    accentColor: '#2ED573',
+    accentColor: '#2B3A67',
     create: () => new RedLightGreenLightMode(),
   };
 
@@ -543,7 +546,7 @@ export class FallingBlocksMode extends BaseGameMode {
     showStandings: false,
     gridType: 'none',
     allowRespawn: false,
-    accentColor: '#1E90FF',
+    accentColor: '#2B3A67',
     create: () => new FallingBlocksMode(),
   };
 

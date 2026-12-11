@@ -15,7 +15,7 @@ export class SumoKnockoutMode extends BaseGameMode {
     gridType: 'none',
     allowRespawn: false,
     isSumoMode: true,
-    accentColor: '#FF4757',
+    accentColor: '#2B3A67',
     create: () => new SumoKnockoutMode(),
   };
 
@@ -40,7 +40,7 @@ export class HotPotatoMode extends BaseGameMode {
     showStandings: false,
     gridType: 'none',
     allowRespawn: false,
-    accentColor: '#FF6B35',
+    accentColor: '#2B3A67',
     create: () => new HotPotatoMode(),
   };
 
@@ -141,7 +141,7 @@ export class ZombieTagMode extends BaseGameMode {
     showStandings: false,
     gridType: 'none',
     allowRespawn: false,
-    accentColor: '#39D353',
+    accentColor: '#2B3A67',
     create: () => new ZombieTagMode(),
   };
 
@@ -250,7 +250,7 @@ export class VampireArenaMode extends BaseGameMode {
     showStandings: true,
     gridType: 'none',
     allowRespawn: false,
-    accentColor: '#C9184A',
+    accentColor: '#2B3A67',
     create: () => new VampireArenaMode(),
   };
 

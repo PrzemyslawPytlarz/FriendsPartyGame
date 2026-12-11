@@ -1,5 +1,8 @@
-import { PLAYER_PALETTES, PlayerId } from '../core/types';
+import { sanitizeCosmeticHatId } from '../core/cosmetics';
+import { t } from '../core/i18n';
+import { getSlotPalette, PlayerId } from '../core/types';
 import { MatchManager } from '../match/MatchManager';
+import { Wardrobe3DRenderer, WardrobePreviewEntry } from './Wardrobe3DRenderer';
 
 const RANK_LABELS = ['1ST', '2ND', '3RD', '4TH'];
 
@@ -26,8 +29,13 @@ interface PlayerAbsorbState {
 export class RoundEndUI {
   private states: PlayerAbsorbState[] = [];
   private maxBarScore = 10;
+  private readonly slime3D = new Wardrobe3DRenderer();
 
   constructor(private readonly match: MatchManager) {}
+
+  public unmount(): void {
+    this.slime3D.unmount();
+  }
 
   public render(container: HTMLElement): void {
     this.states = [];
@@ -60,23 +68,23 @@ export class RoundEndUI {
           <div class="round-end-header">
             <div style="display:flex; justify-content:center; gap:8px; flex-wrap:wrap; margin-bottom:6px;">
               <span class="mini-pill" style="background:var(--gold); font-size:12px; padding:4px 12px;">
-                ${this.match.isSandboxMode ? 'SANDBOX ROUND COMPLETE' : outcome.isSuddenDeath ? 'SUDDEN DEATH COMPLETE' : `ROUND ${this.match.currentRoundIndex}/${this.match.totalPlannedRounds} COMPLETE`}
+                ${this.match.isSandboxMode ? t('roundEnd.sandboxComplete') : outcome.isSuddenDeath ? t('roundEnd.sdComplete') : t('roundEnd.roundComplete', { cur: this.match.currentRoundIndex, total: this.match.totalPlannedRounds })}
               </span>
               ${
                 isDoubled
-                  ? `<span class="mini-pill" style="background:var(--coral); color:#fff; font-size:12px; padding:4px 12px;">DOUBLE FINAL POINTS 2X</span>`
+                  ? `<span class="mini-pill" style="background:var(--coral); color:#fff; font-size:12px; padding:4px 12px;">${t('roundEnd.doubleFinal')}</span>`
                   : ''
               }
             </div>
-            <h1 class="round-end-title">${winnerNames || 'DRAW'} WINS!</h1>
+            <h1 class="round-end-title">${winnerNames ? t('roundEnd.wins', { names: winnerNames }) : t('roundEnd.draw')}</h1>
             <div class="round-end-reason">${outcome.reason}</div>
           </div>
 
           <div class="absorb-players-row">
             ${sorted
               .map((pl) => {
-                const pal = PLAYER_PALETTES[pl.playerId];
                 const slot = this.match.settings.players[pl.playerId];
+                const pal = getSlotPalette(slot, pl.playerId);
                 const prev = this.match.previousMatchScores.get(pl.playerId) ?? 0;
                 const target = this.match.matchScores.get(pl.playerId) ?? prev + pl.pointsAwarded;
                 const rankLabel = RANK_LABELS[pl.rank - 1] ?? `${pl.rank}TH`;
@@ -96,25 +104,19 @@ export class RoundEndUI {
                         ${rankLabel}
                       </span>
                       <span class="absorb-gain-pill" style="background:${pl.pointsAwarded > 0 ? '#2ED573' : '#E2E6F3'};">
-                        ${pl.pointsAwarded > 0 ? `+${pl.pointsAwarded} PTS` : '+0 PTS'}
+                        ${pl.pointsAwarded > 0 ? `+${pl.pointsAwarded} ${t('roundEnd.pts')}` : `+0 ${t('roundEnd.pts')}`}
                       </span>
                     </div>
 
                     <div class="absorb-avatar-stage">
                       ${orbsHtml}
                       <div class="absorb-ring" data-absorb-ring="${pl.playerId}" style="border-color:${pal.css};"></div>
-                      <div class="slime-avatar" data-absorb-avatar="${pl.playerId}" style="background:${pal.css};">
-                        <div class="slime-shine"></div>
-                        <div class="slime-eyes">
-                          <span class="slime-eye"><span class="slime-pupil"></span></span>
-                          <span class="slime-eye"><span class="slime-pupil"></span></span>
-                        </div>
-                      </div>
+                      <div class="absorb-slime-3d-box" data-absorb-avatar="${pl.playerId}"></div>
                     </div>
 
                     <div class="absorb-player-name">${slot.name}</div>
                     <div class="absorb-total-score" data-absorb-score="${pl.playerId}" style="color:${pal.cssDark};">
-                      ${prev} PTS
+                      ${prev} ${t('roundEnd.pts')}
                     </div>
 
                     <div class="pill-bar-track" style="height:14px;">
@@ -133,22 +135,34 @@ export class RoundEndUI {
               })
               .join('')}
           </div>
-
-          <div class="round-end-footer">
-            <button class="btn btn-sm btn-white" data-act="continue">SPACE / ENTER TO CONTINUE</button>
-          </div>
         </div>
       </div>
     `;
 
-    // Cache live DOM references & orb impact timings (orb animation duration = 0.42s)
+    // Cache live DOM references, orb impact timings, & mount real 3D softbody slimes!
+    const previewEntries: WardrobePreviewEntry[] = [];
     for (const pl of sorted) {
+      const slot = this.match.settings.players[pl.playerId];
+      const pal = getSlotPalette(slot, pl.playerId);
       const prev = this.match.previousMatchScores.get(pl.playerId) ?? 0;
       const target = this.match.matchScores.get(pl.playerId) ?? prev + pl.pointsAwarded;
       const orbTimings = Array.from(
         { length: pl.pointsAwarded },
         (_, i) => 0.35 + i * 0.28 + 0.38
       );
+      const avatarEl = container.querySelector<HTMLElement>(`[data-absorb-avatar="${pl.playerId}"]`);
+      if (avatarEl) {
+        previewEntries.push({
+          kind: 'slime',
+          key: `absorb:${pl.playerId}`,
+          element: avatarEl,
+          colorHex: pal.hex,
+          colorCss: pal.css,
+          hatId: sanitizeCosmeticHatId(slot?.hatId),
+          excited: false,
+          spin: false,
+        });
+      }
       this.states.push({
         playerId: pl.playerId,
         prevScore: prev,
@@ -156,18 +170,14 @@ export class RoundEndUI {
         targetScore: target,
         absorbedCount: 0,
         orbTimings,
-        avatarEl: container.querySelector(`[data-absorb-avatar="${pl.playerId}"]`),
+        avatarEl,
         ringEl: container.querySelector(`[data-absorb-ring="${pl.playerId}"]`),
         scoreEl: container.querySelector(`[data-absorb-score="${pl.playerId}"]`),
         barEl: container.querySelector(`[data-absorb-bar="${pl.playerId}"]`),
         cardEl: container.querySelector(`[data-absorb-card="${pl.playerId}"]`),
       });
     }
-
-    container.querySelector('[data-act="continue"]')?.addEventListener('click', () => {
-      this.match.audio.playUiClick();
-      this.match.skipCurrentTransition();
-    });
+    this.slime3D.mount(previewEntries);
   }
 
   /**
@@ -188,7 +198,7 @@ export class RoundEndUI {
         const currentScore = st.prevScore + st.absorbedCount;
 
         if (st.scoreEl) {
-          st.scoreEl.textContent = `${currentScore} PTS`;
+          st.scoreEl.textContent = `${currentScore} ${t('roundEnd.pts')}`;
           st.scoreEl.classList.remove('score-pop');
           void st.scoreEl.offsetWidth;
           st.scoreEl.classList.add('score-pop');
@@ -198,9 +208,7 @@ export class RoundEndUI {
           st.barEl.style.width = `${pct.toFixed(1)}%`;
         }
         if (st.avatarEl) {
-          st.avatarEl.classList.remove('slime-gulp');
-          void st.avatarEl.offsetWidth;
-          st.avatarEl.classList.add('slime-gulp');
+          this.slime3D.triggerGulp(`absorb:${st.playerId}`);
         }
         if (st.ringEl) {
           st.ringEl.classList.remove('ring-burst');

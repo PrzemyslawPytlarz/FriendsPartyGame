@@ -1,12 +1,14 @@
 import type RAPIER from '@dimforge/rapier3d-compat';
 import type * as THREE from 'three';
 import { AudioManager } from '../core/AudioManager';
+import { CosmeticHatId, sanitizeCosmeticHatId } from '../core/cosmetics';
 import { PlayerRuntimeView } from '../core/RoundContext';
-import { InputSlotType, PLAYER_PALETTES, PlayerId, Vec3Like } from '../core/types';
+import { getSlimeColor, InputSlotType, PlayerId, Vec3Like } from '../core/types';
+import type { PlayerNetSnapshot } from '../net/NetProtocol';
 import { BotBrain } from './BotBrain';
 import {
-  CharacterHatType,
   CharacterMesh,
+  ModeHatType,
   RivalColliderSnapshot,
   SoftbodyWorldResolver,
 } from './CharacterMesh';
@@ -27,8 +29,10 @@ export class PlayerController implements PlayerRuntimeView {
   public readonly name: string;
   public readonly inputSlot: InputSlotType;
   public readonly isBot: boolean;
-  public readonly colorCss: string;
-  public readonly colorHex: number;
+  public colorIndex: number;
+  public colorCss: string;
+  public colorHex: number;
+  public cosmeticHatId: CosmeticHatId = 'none';
   public readonly mesh: CharacterMesh;
   public readonly botBrain: BotBrain;
 
@@ -86,21 +90,26 @@ export class PlayerController implements PlayerRuntimeView {
     rapier: typeof RAPIER,
     world: RAPIER.World,
     scene: THREE.Scene,
-    audio: AudioManager
+    audio: AudioManager,
+    colorIndex?: number,
+    hatId?: CosmeticHatId
   ) {
     this.id = id;
     this.name = name;
     this.inputSlot = inputSlot;
     this.isBot = inputSlot === 'bot';
-    const pal = PLAYER_PALETTES[id];
-    this.colorCss = pal.css;
-    this.colorHex = pal.hex;
+    const col = getSlimeColor(colorIndex, id);
+    this.colorIndex = col.index;
+    this.colorCss = col.css;
+    this.colorHex = col.hex;
+    this.cosmeticHatId = sanitizeCosmeticHatId(hatId);
     this.rapier = rapier;
     this.world = world;
     this.audio = audio;
 
     this.botBrain = new BotBrain(id + 1);
     this.mesh = new CharacterMesh(name, this.colorHex, this.colorCss);
+    this.mesh.setCosmeticHat(this.cosmeticHatId);
     this.mesh.addToScene(scene);
 
     const bodyDesc = rapier.RigidBodyDesc.dynamic()
@@ -278,12 +287,26 @@ export class PlayerController implements PlayerRuntimeView {
     this.mesh.triggerSquash(amount);
   }
 
-  public setHatType(hat: CharacterHatType): void {
+  public setHatType(hat: ModeHatType): void {
     this.mesh.setHatType(hat);
+  }
+
+  public setCosmeticHat(hatId: CosmeticHatId | undefined): void {
+    const clean = sanitizeCosmeticHatId(hatId);
+    this.cosmeticHatId = clean;
+    this.mesh.setCosmeticHat(clean);
   }
 
   public setOpacity(alpha: number): void {
     this.mesh.setOpacity(alpha);
+  }
+
+  public setColor(colorIndex: number): void {
+    const col = getSlimeColor(colorIndex, this.id);
+    this.colorIndex = col.index;
+    this.colorCss = col.css;
+    this.colorHex = col.hex;
+    this.mesh.setBaseColor(col.hex);
   }
 
   public setBodyTint(hex: number | null): void {
@@ -292,6 +315,38 @@ export class PlayerController implements PlayerRuntimeView {
 
   public setOverheadTag(text: string | null): void {
     this.mesh.setOverheadTag(text);
+  }
+
+  public getOverheadTag(): string | null {
+    return this.mesh.getOverheadTag();
+  }
+
+  public exportNetSnapshot(actionCooldownRatio: number): PlayerNetSnapshot {
+    const pos = this.getPosition();
+    const vel = this.getVelocity();
+    return {
+      id: this.id,
+      x: Number(pos.x.toFixed(3)),
+      y: Number(pos.y.toFixed(3)),
+      z: Number(pos.z.toFixed(3)),
+      vx: Number(vel.x.toFixed(2)),
+      vy: Number(vel.y.toFixed(2)),
+      vz: Number(vel.z.toFixed(2)),
+      yaw: Number(this.facingYaw.toFixed(3)),
+      alive: this.alive,
+      grounded: this.isGrounded,
+      scale: Number(this.scaleMultiplier.toFixed(3)),
+      hat: this.mesh.getHatType(),
+      tint: this.mesh.getBodyTint(),
+      opacity: Number(this.mesh.getOpacity().toFixed(2)),
+      bubble: this.mesh.isBubbleVisible(),
+      bubbleColor: this.mesh.getBubbleColorHex(),
+      tag: this.mesh.getOverheadTag(),
+      score: Number(this.score.toFixed(2)),
+      health: Number(this.health.toFixed(2)),
+      role: this.role,
+      actionCooldownRatio: Number(actionCooldownRatio.toFixed(2)),
+    };
   }
 
   public markEliminated(): void {
@@ -367,10 +422,12 @@ export class PlayerController implements PlayerRuntimeView {
     }
 
     // 1. Grounded check + contact shadow raycast (excluding our own collider)
+    // Require an upward-facing surface normal (normal.y > 0.65) and positive TOI so scraping
+    // vertical cliff/slab walls NEVER falsely resets isGrounded or airJumpsUsed!
     const pos = this.rigidBody.translation();
     const bottomOffset = (BASE_COLLIDER_HALF_HEIGHT + BASE_COLLIDER_RADIUS) * this.scaleMultiplier;
     const ray = new this.rapier.Ray({ x: pos.x, y: pos.y, z: pos.z }, { x: 0, y: -1, z: 0 });
-    const hit = this.world.castRay(
+    const hit = this.world.castRayAndGetNormal(
       ray,
       18.0,
       true,
@@ -381,10 +438,11 @@ export class PlayerController implements PlayerRuntimeView {
     );
 
     const curVel = this.rigidBody.linvel();
-    if (hit !== null) {
+    const hitFloorNormal = hit !== null && hit.timeOfImpact > 0.002 && hit.normal.y > 0.65;
+    if (hit !== null && hit.normal.y > 0.5 && hit.timeOfImpact > 0.002) {
       const hitY = pos.y - hit.timeOfImpact;
       this.lastShadowY = hitY;
-      this.isGrounded = hit.timeOfImpact <= bottomOffset + 0.14 && curVel.y <= 1.2;
+      this.isGrounded = hitFloorNormal && hit.timeOfImpact <= bottomOffset + 0.14 && curVel.y <= 1.2;
     } else {
       this.lastShadowY = null;
       this.isGrounded = false;
@@ -517,9 +575,95 @@ export class PlayerController implements PlayerRuntimeView {
       }
     }
 
-    // 6. Apply combined linear velocity to Rapier body (zero dash ever!)
-    const finalVx = this.ownVx + this.externalVx + this.knockVx + this.platformCarryVx;
-    const finalVz = this.ownVz + this.externalVz + this.knockVz + this.platformCarryVz;
+    // 6. Smooth step-up & ledge mantle: if pushing into a low step/ramp OR hanging by the eyes
+    // on a platform lip (up to ~70% of body height), smoothly climb up onto the walkable surface!
+    let finalVx = this.ownVx + this.externalVx + this.knockVx + this.platformCarryVx;
+    let finalVz = this.ownVz + this.externalVz + this.knockVz + this.platformCarryVz;
+
+    if (allowInput && inputMag > 0.15 && curVel.y > -7.5) {
+      const dirX = inX / inputMag;
+      const dirZ = inZ / inputMag;
+      const pushToward = finalVx * dirX + finalVz * dirZ;
+      if (pushToward > 0.2) {
+        const radius = BASE_COLLIDER_RADIUS * this.scaleMultiplier;
+        const feetY = pos.y - bottomOffset;
+        const headY = pos.y + bottomOffset;
+        const maxFwdDist = radius + 0.24 * this.scaleMultiplier;
+
+        const fwdOriginMid = { x: pos.x, y: pos.y - bottomOffset * 0.35, z: pos.z };
+        const fwdOriginLow = { x: pos.x, y: feetY + 0.08 * this.scaleMultiplier, z: pos.z };
+        const fwdDir = { x: dirX, y: 0, z: dirZ };
+
+        let wallHit = this.world.castRayAndGetNormal(
+          new this.rapier.Ray(fwdOriginMid, fwdDir),
+          maxFwdDist,
+          true,
+          undefined,
+          undefined,
+          this.collider,
+          this.rigidBody
+        );
+        if (!wallHit || wallHit.timeOfImpact <= 0.001 || wallHit.normal.y >= 0.65) {
+          wallHit = this.world.castRayAndGetNormal(
+            new this.rapier.Ray(fwdOriginLow, fwdDir),
+            maxFwdDist,
+            true,
+            undefined,
+            undefined,
+            this.collider,
+            this.rigidBody
+          );
+        }
+
+        if (wallHit && wallHit.timeOfImpact > 0.001 && wallHit.normal.y < 0.65) {
+          const probeDist = wallHit.timeOfImpact + 0.16 * this.scaleMultiplier;
+          const probeStartY = headY + 0.24 * this.scaleMultiplier;
+          const downMaxDist = probeStartY - feetY + 0.05 * this.scaleMultiplier;
+          const topHit = this.world.castRayAndGetNormal(
+            new this.rapier.Ray(
+              { x: pos.x + dirX * probeDist, y: probeStartY, z: pos.z + dirZ * probeDist },
+              { x: 0, y: -1, z: 0 }
+            ),
+            downMaxDist,
+            true,
+            undefined,
+            undefined,
+            this.collider,
+            this.rigidBody
+          );
+
+          if (
+            topHit &&
+            topHit.timeOfImpact > 0.04 * this.scaleMultiplier &&
+            topHit.normal.y > 0.72
+          ) {
+            const ledgeTopY = probeStartY - topHit.timeOfImpact;
+            const stepHeight = ledgeTopY - feetY;
+            const maxClimbHeight = 0.72 * this.scaleMultiplier;
+            if (stepHeight >= 0.02 * this.scaleMultiplier && stepHeight <= maxClimbHeight) {
+              const gravFactor = Math.sqrt(Math.max(0.35, this.stats.gravityScale));
+              const climbVy = Math.max(4.6, Math.min(7.4, 3.8 + stepHeight * 5.2)) * gravFactor;
+              if (nextVy < climbVy) {
+                nextVy = climbVy;
+              }
+              // Keep gentle forward momentum onto the ledge so the curved belly clears the lip cleanly
+              const minForward = this.stats.walkSpeed * 0.85;
+              if (pushToward < minForward) {
+                const boost = minForward - pushToward;
+                finalVx += dirX * boost;
+                finalVz += dirZ * boost;
+              }
+              if (stepHeight <= 0.28 * this.scaleMultiplier) {
+                const liftY = Math.min(stepHeight, 3.6 * dt);
+                this.rigidBody.setTranslation({ x: pos.x, y: pos.y + liftY, z: pos.z }, true);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Apply combined linear velocity to Rapier body (zero dash ever!)
     this.rigidBody.setLinvel({ x: finalVx, y: nextVy, z: finalVz }, true);
 
     // Clear per-step platform carry (re-applied by MovingPlatform collision pass)

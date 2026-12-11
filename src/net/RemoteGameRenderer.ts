@@ -1,0 +1,720 @@
+import * as THREE from 'three';
+import { ArenaCamera } from '../arena/ArenaCamera';
+import { BaseArena } from '../arena/BaseArena';
+import { CosmeticHatId, sanitizeCosmeticHatId } from '../core/cosmetics';
+import { AudioManager } from '../core/AudioManager';
+import { ContentRegistry } from '../core/ContentRegistry';
+import { getArenaScaleForPlayerCount } from '../core/MatchSettings';
+import { getSlimeColor, PlayerId, PlayerSlotConfig } from '../core/types';
+import { ArenaEntities } from '../match/ArenaEntities';
+import {
+  getNearestLobbyStation,
+  LobbyEnvironment3D,
+  LobbyStationId,
+} from '../match/LobbyWorld';
+import { CharacterMesh } from '../player/CharacterMesh';
+import { BASE_COLLIDER_HALF_HEIGHT, BASE_COLLIDER_RADIUS } from '../player/PlayerStats';
+import {
+  HostToClientMessage,
+  LobbyPlayerNetSnapshot,
+  LobbyWorldNetSnapshot,
+  ModeVisualsNetSnapshot,
+  NetGameEvent,
+  PlayerNetSnapshot,
+  WorldNetSnapshot,
+} from './NetProtocol';
+
+interface RemotePlayerVisual {
+  id: PlayerId;
+  mesh: CharacterMesh;
+  curX: number;
+  curY: number;
+  curZ: number;
+  curYaw: number;
+  target: PlayerNetSnapshot | null;
+  initialized: boolean;
+}
+
+interface RemoteLobbyVisual {
+  id: PlayerId;
+  mesh: CharacterMesh;
+  curX: number;
+  curY: number;
+  curZ: number;
+  curYaw: number;
+  colorIndex: number;
+  hatId: CosmeticHatId;
+  target: LobbyPlayerNetSnapshot | null;
+  initialized: boolean;
+}
+
+/**
+ * Local 60 FPS Three.js renderer for remote /game/:CODE PCs.
+ * Mirrors the Host's 30 Hz compact world snapshots with smooth interpolation,
+ * live 14-node 3D softbody physics, all 20 modes' visuals, 16-piece shatter VFX,
+ * and procedural Web Audio SFX with zero Rapier3D physics overhead.
+ */
+export class RemoteGameRenderer {
+  public latestSnapshot: WorldNetSnapshot | null = null;
+  public currentModeId = 'sumo_knockout';
+  public currentMapId = 'floating_courtyard';
+  public activeCardIds: string[] = [];
+  public roundIndex = 0;
+  public totalPlannedRounds = 0;
+  public isSuddenDeath = false;
+
+  private arena: BaseArena | null = null;
+  private entities: ArenaEntities | null = null;
+  private lobbyEnv: LobbyEnvironment3D | null = null;
+  private lobbyPlayers: Map<PlayerId, RemoteLobbyVisual> = new Map();
+  private lobbyElapsed = 0;
+  private lastLobbyTick = -1;
+  private players: Map<PlayerId, RemotePlayerVisual> = new Map();
+  private playerColorHexMap: Map<PlayerId, number> = new Map();
+  private modePropGroup: THREE.Group | null = null;
+
+  // Mode-specific 3D mirror handles
+  private ringMesh: THREE.Mesh | null = null;
+  private beamMesh: THREE.Mesh | null = null;
+  private beamImpactRing: THREE.Mesh | null = null;
+  private discoGroup: THREE.Group | null = null;
+  private eyeGroup: THREE.Group | null = null;
+  private eyeIrisMat: THREE.MeshStandardMaterial | null = null;
+  private eyeRingMat: THREE.MeshBasicMaterial | null = null;
+  private hillGroup: THREE.Group | null = null;
+
+  constructor(
+    private readonly scene: THREE.Scene,
+    private readonly camera: ArenaCamera,
+    private readonly registry: ContentRegistry,
+    private readonly audio: AudioManager
+  ) {}
+
+  public mountBackdrop(mapId: string): void {
+    this.teardownRound();
+    const mapMeta = this.registry.getMap(mapId) ?? this.registry.maps[0];
+    this.arena = new BaseArena(mapMeta, this.scene, null, null, 'none');
+    this.camera.setMode('menu_orbit', this.arena.halfExtent);
+  }
+
+  public mountLobby(): void {
+    if (this.lobbyEnv) return;
+    this.teardownRound();
+    this.lobbyEnv = new LobbyEnvironment3D(this.scene);
+    this.lobbyElapsed = 0;
+    this.lastLobbyTick = -1;
+    this.camera.resetEffects();
+    this.camera.setMode('gameplay', 6.4);
+  }
+
+  public isLobbyMounted(): boolean {
+    return this.lobbyEnv !== null;
+  }
+
+  public applyLobbySnapshot(snap: LobbyWorldNetSnapshot): void {
+    if (!this.lobbyEnv) this.mountLobby();
+    if (snap.tick < this.lastLobbyTick && this.lastLobbyTick - snap.tick < 500) {
+      return;
+    }
+    this.lastLobbyTick = snap.tick;
+    const activeIds = new Set(snap.players.map((p) => p.id));
+
+    for (const [id, lp] of this.lobbyPlayers) {
+      if (!activeIds.has(id)) {
+        lp.mesh.removeFromScene(this.scene);
+        lp.mesh.dispose();
+        this.lobbyPlayers.delete(id);
+      }
+    }
+
+    for (const ps of snap.players) {
+      let lp = this.lobbyPlayers.get(ps.id);
+      if (!lp) {
+        const col = getSlimeColor(ps.colorIndex, ps.id);
+        const hatId = sanitizeCosmeticHatId(ps.hatId);
+        const mesh = new CharacterMesh(`P${ps.id + 1}`, col.hex, col.css);
+        mesh.setCosmeticHat(hatId);
+        mesh.addToScene(this.scene);
+        lp = {
+          id: ps.id,
+          mesh,
+          curX: ps.x,
+          curY: ps.y,
+          curZ: ps.z,
+          curYaw: ps.yaw,
+          colorIndex: ps.colorIndex,
+          hatId,
+          target: ps,
+          initialized: true,
+        };
+        this.lobbyPlayers.set(ps.id, lp);
+      } else {
+        lp.target = ps;
+        if (lp.colorIndex !== ps.colorIndex) {
+          lp.colorIndex = ps.colorIndex;
+          lp.mesh.setBaseColor(getSlimeColor(ps.colorIndex, ps.id).hex);
+        }
+        const nextHat = sanitizeCosmeticHatId(ps.hatId);
+        if (lp.hatId !== nextHat) {
+          lp.hatId = nextHat;
+          lp.mesh.setCosmeticHat(nextHat);
+        }
+      }
+    }
+  }
+
+  public getNearLobbyStationForSlot(slotId: PlayerId): LobbyStationId | null {
+    const lp = this.lobbyPlayers.get(slotId);
+    if (!lp) return null;
+    return getNearestLobbyStation(lp.curX, lp.curZ);
+  }
+
+  public pickLobbyStationAtNdc(ndcX: number, ndcY: number): LobbyStationId | null {
+    if (!this.lobbyEnv) return null;
+    return this.lobbyEnv.pickStationAtNdc(ndcX, ndcY, this.camera.camera);
+  }
+
+  public startRound(msg: Extract<HostToClientMessage, { type: 'H2C_ROUND_START' }>): void {
+    this.teardownRound();
+    this.currentModeId = msg.modeId;
+    this.currentMapId = msg.mapId;
+    this.activeCardIds = [...msg.activeCardIds];
+    this.roundIndex = msg.roundIndex;
+    this.totalPlannedRounds = msg.totalPlannedRounds;
+    this.isSuddenDeath = msg.isSuddenDeath;
+
+    const modeMeta = this.registry.getMode(msg.modeId) ?? this.registry.modes[0];
+    const mapMeta = this.registry.getMap(msg.mapId) ?? this.registry.maps[0];
+    const arenaScale = msg.arenaScale ?? getArenaScaleForPlayerCount(msg.playerSlots.length);
+
+    this.arena = new BaseArena(mapMeta, this.scene, null, null, modeMeta.gridType, arenaScale);
+    this.entities = new ArenaEntities(this.scene);
+    this.playerColorHexMap.clear();
+
+    msg.playerSlots.forEach((slot: PlayerSlotConfig, idx: number) => {
+      const col = getSlimeColor(slot.colorIndex, slot.id);
+      this.playerColorHexMap.set(slot.id, col.hex);
+      const sp = this.arena!.spawnPoints[idx % this.arena!.spawnPoints.length] ?? {
+        x: 0,
+        y: 1.5,
+        z: 0,
+      };
+      const mesh = new CharacterMesh(slot.name, col.hex, col.css);
+      mesh.addToScene(this.scene);
+      this.players.set(slot.id, {
+        id: slot.id,
+        mesh,
+        curX: sp.x,
+        curY: sp.y + 0.25,
+        curZ: sp.z,
+        curYaw: 0,
+        target: null,
+        initialized: false,
+      });
+    });
+
+    this.buildModeVisuals(msg.modeId);
+    this.camera.resetEffects();
+    this.camera.setMode('gameplay', this.arena.halfExtent);
+  }
+
+  public applySnapshot(snap: WorldNetSnapshot): void {
+    if (this.latestSnapshot && snap.tick < this.latestSnapshot.tick) {
+      return; // Ignore out-of-order stale UDP packets
+    }
+    this.latestSnapshot = snap;
+
+    for (const ps of snap.players) {
+      const rp = this.players.get(ps.id);
+      if (!rp) continue;
+      rp.target = ps;
+      if (!rp.initialized) {
+        rp.curX = ps.x;
+        rp.curY = ps.y;
+        rp.curZ = ps.z;
+        rp.curYaw = ps.yaw;
+        rp.initialized = true;
+      }
+      rp.mesh.setVisible(ps.alive);
+      rp.mesh.setScaleMultiplier(ps.scale);
+      rp.mesh.setSnapshotHat(ps.hat);
+      rp.mesh.setBodyTint(ps.tint);
+      rp.mesh.setOpacity(ps.opacity);
+      rp.mesh.setBubbleVisible(ps.bubble, ps.bubbleColor);
+      rp.mesh.setOverheadTag(ps.tag);
+    }
+
+    if (this.arena) {
+      this.arena.applyNetSnapshot(snap.arena, 0.45, this.playerColorHexMap);
+    }
+    if (this.entities) {
+      this.entities.applyRemoteSnapshot(snap.entities, snap.elapsed);
+    }
+    this.updateModeVisuals(snap.modeVisuals, snap.elapsed);
+  }
+
+  public applyEvents(events: NetGameEvent[]): void {
+    for (const ev of events) {
+      switch (ev.type) {
+        case 'shatter':
+          this.entities?.spawnShatterGibs(ev.x, ev.y, ev.z, ev.colorHex, ev.scale);
+          break;
+        case 'shockwave':
+          this.entities?.spawnShockwave(ev.x, ev.y, ev.z, ev.maxRadius, ev.colorHex);
+          break;
+        case 'squash':
+          this.players.get(ev.playerId)?.mesh.triggerSquash(ev.amount);
+          break;
+        case 'impact':
+          this.players.get(ev.playerId)?.mesh.triggerImpact(ev.vx, ev.vy, ev.vz);
+          break;
+        case 'cameraTrauma':
+          this.camera.addTrauma(ev.amount);
+          break;
+        case 'cameraRoll':
+          this.camera.setRollWobble(ev.amount);
+          break;
+        case 'sfx':
+          this.playRemoteSfx(ev.sound);
+          break;
+      }
+    }
+  }
+
+  private playRemoteSfx(sound: Extract<NetGameEvent, { type: 'sfx' }>['sound']): void {
+    switch (sound) {
+      case 'jump':
+        this.audio.playJump();
+        break;
+      case 'land':
+        this.audio.playLand();
+        break;
+      case 'bump':
+        this.audio.playBump();
+        break;
+      case 'sumoHit':
+        this.audio.playSumoHit();
+        break;
+      case 'shatter':
+        this.audio.playShatter();
+        break;
+      case 'laser':
+        this.audio.playLaser();
+        break;
+      case 'explosion':
+        this.audio.playExplosion();
+        break;
+      case 'coin':
+        this.audio.playCoin();
+        break;
+      case 'crown':
+        this.audio.playCoin();
+        break;
+      case 'bounce':
+        this.audio.playBounce();
+        break;
+      case 'shield':
+        this.audio.playShield();
+        break;
+      case 'blink':
+        this.audio.playBlink();
+        break;
+      case 'warning':
+        this.audio.playWarning();
+        break;
+      case 'tick':
+        this.audio.playTick(false);
+        break;
+      case 'tickUrgent':
+        this.audio.playTick(true);
+        break;
+      case 'victory':
+        this.audio.playVictory();
+        break;
+      case 'uiClick':
+        this.audio.playUiClick();
+        break;
+      case 'cardReveal':
+        this.audio.playCardReveal();
+        break;
+    }
+  }
+
+  public update(dt: number): void {
+    const clampedDt = Math.min(0.05, Math.max(0.001, dt));
+
+    if (this.lobbyEnv) {
+      this.lobbyElapsed += clampedDt;
+      const alpha = Math.min(1, clampedDt * 22);
+      const rivalsList: Array<{
+        id: PlayerId;
+        x: number;
+        y: number;
+        z: number;
+        radius: number;
+        halfHeight: number;
+      }> = [];
+
+      let nearSettings = false;
+      let nearWardrobe = false;
+      let fx = 0;
+      let fz = 0;
+      let count = 0;
+
+      for (const lp of this.lobbyPlayers.values()) {
+        const t = lp.target;
+        if (!t) continue;
+        const jumpDist = Math.hypot(t.x - lp.curX, t.y - lp.curY, t.z - lp.curZ);
+        if (jumpDist > 3.0) {
+          lp.curX = t.x;
+          lp.curY = t.y;
+          lp.curZ = t.z;
+        } else {
+          lp.curX += (t.x - lp.curX) * alpha;
+          lp.curY += (t.y - lp.curY) * alpha;
+          lp.curZ += (t.z - lp.curZ) * alpha;
+        }
+        let dyaw = t.yaw - lp.curYaw;
+        while (dyaw > Math.PI) dyaw -= Math.PI * 2;
+        while (dyaw < -Math.PI) dyaw += Math.PI * 2;
+        lp.curYaw += dyaw * alpha;
+
+        rivalsList.push({
+          id: lp.id,
+          x: lp.curX,
+          y: lp.curY,
+          z: lp.curZ,
+          radius: BASE_COLLIDER_RADIUS,
+          halfHeight: BASE_COLLIDER_HALF_HEIGHT,
+        });
+        const st = getNearestLobbyStation(lp.curX, lp.curZ);
+        if (st === 'settings') nearSettings = true;
+        if (st === 'wardrobe') nearWardrobe = true;
+        fx += lp.curX;
+        fz += lp.curZ;
+        count++;
+      }
+
+      const worldResolver = (wx: number, wy: number, wz: number, rad: number) =>
+        this.lobbyEnv!.resolveSoftbodyNode(wx, wy, wz, rad);
+
+      for (const lp of this.lobbyPlayers.values()) {
+        const t = lp.target;
+        if (!t) continue;
+        const horizSpeed = Math.hypot(t.vx, t.vz);
+        const rivals = rivalsList.filter((r) => r.id !== lp.id);
+        lp.mesh.updateVisual(
+          clampedDt,
+          lp.curX,
+          lp.curY,
+          lp.curZ,
+          lp.curYaw,
+          horizSpeed,
+          t.grounded,
+          0,
+          t.vx,
+          t.vy,
+          t.vz,
+          worldResolver,
+          rivals
+        );
+      }
+
+      this.lobbyEnv.updateVisuals(nearSettings, nearWardrobe, this.lobbyElapsed);
+      this.camera.update(
+        clampedDt,
+        count > 0 ? { x: (fx / count) * 0.35, y: 0, z: (fz / count) * 0.35 - 0.5 } : { x: 0, y: 0, z: -0.5 }
+      );
+      return;
+    }
+
+    if (!this.entities) {
+      // Menu / Lobby backdrop orbit
+      if (this.arena) {
+        this.arena.update(clampedDt);
+      }
+      this.camera.update(clampedDt);
+      return;
+    }
+
+    const alpha = Math.min(1, clampedDt * 22);
+    const rivalSnapshots: Array<{
+      id: PlayerId;
+      x: number;
+      y: number;
+      z: number;
+      radius: number;
+      halfHeight: number;
+    }> = [];
+
+    for (const rp of this.players.values()) {
+      const t = rp.target;
+      if (!t || !t.alive) continue;
+      // Snap cleanly on teleports (Blink / Portal Edges / Respawn)
+      const jumpDist = Math.hypot(t.x - rp.curX, t.y - rp.curY, t.z - rp.curZ);
+      if (jumpDist > 3.5) {
+        rp.curX = t.x;
+        rp.curY = t.y;
+        rp.curZ = t.z;
+      } else {
+        rp.curX += (t.x - rp.curX) * alpha;
+        rp.curY += (t.y - rp.curY) * alpha;
+        rp.curZ += (t.z - rp.curZ) * alpha;
+      }
+      let dyaw = t.yaw - rp.curYaw;
+      while (dyaw > Math.PI) dyaw -= Math.PI * 2;
+      while (dyaw < -Math.PI) dyaw += Math.PI * 2;
+      rp.curYaw += dyaw * alpha;
+
+      rivalSnapshots.push({
+        id: rp.id,
+        x: rp.curX,
+        y: rp.curY,
+        z: rp.curZ,
+        radius: BASE_COLLIDER_RADIUS * t.scale,
+        halfHeight: BASE_COLLIDER_HALF_HEIGHT * t.scale,
+      });
+    }
+
+    const worldResolver = this.arena
+      ? (wx: number, wy: number, wz: number, rad: number) =>
+          this.arena!.resolveSoftbodyNode(wx, wy, wz, rad)
+      : undefined;
+
+    let focusX = 0;
+    let focusZ = 0;
+    let aliveCount = 0;
+
+    for (const rp of this.players.values()) {
+      const t = rp.target;
+      if (!t || !t.alive) continue;
+      const groundY = this.arena ? this.arena.getSafeGroundHeightAt(rp.curX, rp.curZ) : 0;
+      const shadowY = groundY > -50 ? groundY : rp.curY - 1.5;
+      const horizSpeed = Math.hypot(t.vx, t.vz);
+      const rivals = rivalSnapshots.filter((s) => s.id !== rp.id);
+      rp.mesh.updateVisual(
+        clampedDt,
+        rp.curX,
+        rp.curY,
+        rp.curZ,
+        rp.curYaw,
+        horizSpeed,
+        t.grounded,
+        shadowY,
+        t.vx,
+        t.vy,
+        t.vz,
+        worldResolver,
+        rivals
+      );
+      if (t.role !== 'pilot') {
+        focusX += rp.curX;
+        focusZ += rp.curZ;
+        aliveCount++;
+      }
+    }
+
+    if (this.entities && this.arena) {
+      this.entities.updateVisualOnlyVfx(clampedDt, (x, z) =>
+        this.arena!.getSafeGroundHeightAt(x, z)
+      );
+    }
+
+    if (aliveCount > 0) {
+      this.camera.update(clampedDt, { x: focusX / aliveCount, y: 0, z: focusZ / aliveCount });
+    } else {
+      this.camera.update(clampedDt);
+    }
+  }
+
+  private buildModeVisuals(modeId: string): void {
+    this.clearModeVisuals();
+    this.modePropGroup = new THREE.Group();
+
+    if (modeId === 'king_of_the_ring') {
+      const geo = new THREE.RingGeometry(0.92, 1.0, 48);
+      geo.rotateX(-Math.PI / 2);
+      this.ringMesh = new THREE.Mesh(
+        geo,
+        new THREE.MeshBasicMaterial({
+          color: 0x00f5d4,
+          transparent: true,
+          opacity: 0.9,
+          side: THREE.DoubleSide,
+        })
+      );
+      this.ringMesh.position.y = 0.08;
+      this.ringMesh.scale.setScalar(8.5);
+      this.modePropGroup.add(this.ringMesh);
+    } else if (modeId === 'laser_commander') {
+      const perch = new THREE.Mesh(
+        new THREE.CylinderGeometry(1.3, 1.0, 0.5, 16),
+        new THREE.MeshStandardMaterial({ color: 0x2b2d42, roughness: 0.4 })
+      );
+      perch.position.set(0, 5.5, -7.8);
+      this.beamMesh = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.48, 0.48, 12, 16),
+        new THREE.MeshBasicMaterial({ color: 0xff2e63, transparent: true, opacity: 0.85 })
+      );
+      this.beamMesh.position.set(0, 5.8, 0);
+      const ringGeo = new THREE.RingGeometry(0.55, 0.95, 24);
+      ringGeo.rotateX(-Math.PI / 2);
+      this.beamImpactRing = new THREE.Mesh(
+        ringGeo,
+        new THREE.MeshBasicMaterial({ color: 0xffbe0b, side: THREE.DoubleSide })
+      );
+      this.beamImpactRing.position.set(0, 0.09, 0);
+      this.modePropGroup.add(perch, this.beamMesh, this.beamImpactRing);
+    } else if (modeId === 'laser_disco') {
+      const beamLen = (this.arena?.halfExtent ?? 7.5) * 2.26;
+      this.discoGroup = new THREE.Group();
+      const hub = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.6, 0.75, 1.2, 16),
+        new THREE.MeshStandardMaterial({
+          color: 0x22263a,
+          emissive: 0xff2e93,
+          emissiveIntensity: 0.4,
+        })
+      );
+      hub.position.y = 0.6;
+      const beamMat = new THREE.MeshBasicMaterial({ color: 0xff1e7a });
+      const b1 = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.14, beamLen, 10), beamMat);
+      b1.rotation.z = Math.PI / 2;
+      b1.position.y = 0.52;
+      const b2 = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.14, beamLen, 10), beamMat);
+      b2.rotation.x = Math.PI / 2;
+      b2.position.y = 0.52;
+      this.discoGroup.add(hub, b1, b2);
+      this.modePropGroup.add(this.discoGroup);
+    } else if (modeId === 'red_light_green_light') {
+      this.eyeGroup = new THREE.Group();
+      this.eyeGroup.position.set(0, 4.4, -8.8);
+      const sclera = new THREE.Mesh(
+        new THREE.SphereGeometry(1.65, 22, 18),
+        new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.2 })
+      );
+      this.eyeIrisMat = new THREE.MeshStandardMaterial({
+        color: 0x2ed573,
+        emissive: 0x2ed573,
+        emissiveIntensity: 0.65,
+      });
+      const iris = new THREE.Mesh(new THREE.SphereGeometry(0.85, 16, 14), this.eyeIrisMat);
+      iris.position.set(0, 0, 1.15);
+      const pupil = new THREE.Mesh(
+        new THREE.SphereGeometry(0.42, 12, 10),
+        new THREE.MeshBasicMaterial({ color: 0x111524 })
+      );
+      pupil.position.set(0, 0, 1.72);
+      this.eyeRingMat = new THREE.MeshBasicMaterial({ color: 0x2ed573 });
+      const halo = new THREE.Mesh(new THREE.TorusGeometry(2.1, 0.16, 10, 32), this.eyeRingMat);
+      this.eyeGroup.add(sclera, iris, pupil, halo);
+      this.modePropGroup.add(this.eyeGroup);
+    } else if (modeId === 'hill_king') {
+      this.hillGroup = new THREE.Group();
+      const ringGeo = new THREE.RingGeometry(2.15, 2.55, 36);
+      ringGeo.rotateX(-Math.PI / 2);
+      const ring = new THREE.Mesh(
+        ringGeo,
+        new THREE.MeshBasicMaterial({
+          color: 0x00f5d4,
+          transparent: true,
+          opacity: 0.9,
+          side: THREE.DoubleSide,
+        })
+      );
+      ring.position.y = 0.08;
+      const beam = new THREE.Mesh(
+        new THREE.CylinderGeometry(2.35, 2.35, 2.2, 24, 1, true),
+        new THREE.MeshBasicMaterial({
+          color: 0x00f5d4,
+          transparent: true,
+          opacity: 0.2,
+          side: THREE.DoubleSide,
+        })
+      );
+      beam.position.y = 1.1;
+      this.hillGroup.add(ring, beam);
+      this.modePropGroup.add(this.hillGroup);
+    }
+
+    this.scene.add(this.modePropGroup);
+  }
+
+  private updateModeVisuals(mv: ModeVisualsNetSnapshot, elapsed: number): void {
+    if (this.ringMesh && typeof mv.ringRadius === 'number') {
+      this.ringMesh.scale.setScalar(Math.max(0.5, mv.ringRadius));
+    }
+    if (this.beamMesh && this.beamImpactRing && typeof mv.beamX === 'number' && typeof mv.beamZ === 'number') {
+      const r = mv.beamOvercharged ? 1.25 : 0.72;
+      this.beamMesh.position.set(mv.beamX, 5.8, mv.beamZ);
+      this.beamMesh.scale.set(r * 1.4, 1, r * 1.4);
+      this.beamImpactRing.position.set(mv.beamX, 0.09, mv.beamZ);
+      this.beamImpactRing.scale.setScalar(r * 1.25);
+    }
+    if (this.discoGroup && typeof mv.discoAngle === 'number') {
+      this.discoGroup.rotation.y = mv.discoAngle;
+    }
+    if (this.eyeGroup) {
+      this.eyeGroup.position.y = 4.4 + Math.sin(elapsed * 2.6) * 0.22;
+      if (mv.lightState && this.eyeIrisMat && this.eyeRingMat) {
+        const hex =
+          mv.lightState === 'red' ? 0xff2e55 : mv.lightState === 'yellow' ? 0xffc312 : 0x2ed573;
+        this.eyeIrisMat.color.setHex(hex);
+        this.eyeIrisMat.emissive.setHex(hex);
+        this.eyeRingMat.color.setHex(hex);
+      }
+    }
+    if (this.hillGroup && typeof mv.hillX === 'number' && typeof mv.hillZ === 'number') {
+      this.hillGroup.position.set(mv.hillX, 0, mv.hillZ);
+    }
+  }
+
+  private clearModeVisuals(): void {
+    if (this.modePropGroup) {
+      this.scene.remove(this.modePropGroup);
+      this.modePropGroup.traverse((o) => {
+        if (o instanceof THREE.Mesh) {
+          o.geometry.dispose();
+          if (Array.isArray(o.material)) o.material.forEach((m) => m.dispose());
+          else o.material.dispose();
+        }
+      });
+      this.modePropGroup = null;
+    }
+    this.ringMesh = null;
+    this.beamMesh = null;
+    this.beamImpactRing = null;
+    this.discoGroup = null;
+    this.eyeGroup = null;
+    this.eyeIrisMat = null;
+    this.eyeRingMat = null;
+    this.hillGroup = null;
+  }
+
+  public teardownRound(): void {
+    this.latestSnapshot = null;
+    this.clearModeVisuals();
+    for (const lp of this.lobbyPlayers.values()) {
+      lp.mesh.removeFromScene(this.scene);
+      lp.mesh.dispose();
+    }
+    this.lobbyPlayers.clear();
+    if (this.lobbyEnv) {
+      this.lobbyEnv.dispose();
+      this.lobbyEnv = null;
+    }
+    for (const rp of this.players.values()) {
+      rp.mesh.removeFromScene(this.scene);
+      rp.mesh.dispose();
+    }
+    this.players.clear();
+    if (this.entities) {
+      this.entities.dispose();
+      this.entities = null;
+    }
+    if (this.arena) {
+      this.arena.dispose();
+      this.arena = null;
+    }
+  }
+}

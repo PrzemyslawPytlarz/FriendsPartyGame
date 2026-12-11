@@ -4,9 +4,11 @@ import { ArenaCamera } from '../arena/ArenaCamera';
 import { BaseArena, MapMetadata } from '../arena/BaseArena';
 import { BaseChaosCard, ChaosCardDefinition } from '../chaosCards/BaseChaosCard';
 import { AudioManager } from '../core/AudioManager';
+import { getArenaScaleForPlayerCount } from '../core/MatchSettings';
 import { PlayerRuntimeView, RoundContext, RoundHudOverlayState } from '../core/RoundContext';
 import { PlayerId, PlayerSlotConfig, RoundOutcome } from '../core/types';
 import { BaseGameMode, ModeMetadata } from '../modes/BaseGameMode';
+import type { ModeVisualsNetSnapshot, NetGameEvent, WorldNetSnapshot } from '../net/NetProtocol';
 import { InputProvider, PlayerInputFrame } from '../player/InputProvider';
 import { PlayerController } from '../player/PlayerController';
 import { createBasePlayerStats } from '../player/PlayerStats';
@@ -54,6 +56,20 @@ export class RoundController {
   private contactCooldowns: Map<string, number> = new Map();
   private lastCountdownBeep = 4;
   private disposed = false;
+  private netEventListener: ((event: NetGameEvent) => void) | null = null;
+  private disconnectedRemoteSlots: Set<PlayerId> = new Set();
+
+  public setNetEventListener(listener: ((event: NetGameEvent) => void) | null): void {
+    this.netEventListener = listener;
+  }
+
+  public setDisconnectedRemoteSlots(slots: Set<PlayerId>): void {
+    this.disconnectedRemoteSlots = slots;
+  }
+
+  private emitNetEvent(ev: NetGameEvent): void {
+    this.netEventListener?.(ev);
+  }
 
   constructor(
     rapier: typeof RAPIER,
@@ -71,8 +87,16 @@ export class RoundController {
     this.mode = config.modeMeta.create();
     this.activeCards = config.cardDefs.map((d) => d.create());
 
-    // Build themed arena (or themed grid deck for Crumble / Color Drop / Paint War)
-    this.arena = new BaseArena(config.mapMeta, scene, rapier, this.world, config.modeMeta.gridType);
+    // Build themed arena scaled dynamically for active player count (<=4: 1.0x, 5-8: 1.3x, 9-11: 1.6x, 12-16: 1.9x)
+    const arenaScale = getArenaScaleForPlayerCount(config.playerSlots.length);
+    this.arena = new BaseArena(
+      config.mapMeta,
+      scene,
+      rapier,
+      this.world,
+      config.modeMeta.gridType,
+      arenaScale
+    );
     this.entities = new ArenaEntities(scene);
 
     // Spawn players with combined Chaos Card stats
@@ -91,7 +115,9 @@ export class RoundController {
         rapier,
         this.world,
         scene,
-        audio
+        audio,
+        slot.colorIndex,
+        slot.hatId
       );
       player.applyStats({ ...baseStats });
       this.players.push(player);
@@ -123,8 +149,14 @@ export class RoundController {
       timeScale: 1.0,
       modeData: {},
       hud,
-      addCameraTrauma: (amt) => this.camera.addTrauma(amt),
-      setCameraRollWobble: (amt) => this.camera.setRollWobble(amt),
+      addCameraTrauma: (amt) => {
+        this.camera.addTrauma(amt);
+        this.emitNetEvent({ type: 'cameraTrauma', amount: amt });
+      },
+      setCameraRollWobble: (amt) => {
+        this.camera.setRollWobble(amt);
+        this.emitNetEvent({ type: 'cameraRoll', amount: amt });
+      },
       eliminatePlayer: (pid, killerId, cause) => this.handleElimination(pid, killerId ?? null, cause),
       respawnPlayer: (pid) => this.handleRespawn(pid),
       getPlayer: (pid) => this.players.find((p) => p.id === pid),
@@ -210,10 +242,10 @@ export class RoundController {
   ): Map<PlayerId, PlayerInputFrame> {
     const map = new Map<PlayerId, PlayerInputFrame>();
     for (const p of this.players) {
-      if (p.isBot) {
+      if (p.isBot || (p.inputSlot === 'remote' && this.disconnectedRemoteSlots.has(p.id))) {
         map.set(p.id, p.botBrain.computeInput(p, this.ctx, this.mode.meta.id, dt));
       } else if (inputProvider) {
-        map.set(p.id, inputProvider.pollSlot(p.inputSlot));
+        map.set(p.id, inputProvider.pollSlot(p.inputSlot, p.id));
       } else {
         map.set(p.id, {
           moveX: 0,
@@ -508,6 +540,12 @@ export class RoundController {
               a.addKnockback(-nx * forceOnA, 5.4, -nz * forceOnA);
               this.audio.playSumoHit();
               this.camera.addTrauma(0.38);
+              this.emitNetEvent({ type: 'impact', playerId: b.id, vx: nx * forceOnB, vy: 5.4, vz: nz * forceOnB });
+              this.emitNetEvent({ type: 'impact', playerId: a.id, vx: -nx * forceOnA, vy: 5.4, vz: -nz * forceOnA });
+              this.emitNetEvent({ type: 'sfx', sound: 'sumoHit' });
+              this.emitNetEvent({ type: 'cameraTrauma', amount: 0.38 });
+              this.emitNetEvent({ type: 'haptic', playerId: a.id, pattern: 'bump' });
+              this.emitNetEvent({ type: 'haptic', playerId: b.id, pattern: 'bump' });
             } else {
               // Light playful gentle bump (~3.7x weaker than Sumo, tiny hop, zero stun, does NOT pop Bubble Shield)
               const forceOnB = GENTLE_BUMP_FORCE * ratioAtoB * a.stats.knockbackDealtMultiplier;
@@ -515,6 +553,9 @@ export class RoundController {
               b.applyGentleBump(nx * forceOnB, 1.35, nz * forceOnB);
               a.applyGentleBump(-nx * forceOnA, 1.35, -nz * forceOnA);
               this.audio.playBump();
+              this.emitNetEvent({ type: 'squash', playerId: a.id, amount: 0.14 });
+              this.emitNetEvent({ type: 'squash', playerId: b.id, amount: 0.14 });
+              this.emitNetEvent({ type: 'sfx', sound: 'bump' });
             }
           }
         }
@@ -531,6 +572,17 @@ export class RoundController {
     this.entities.spawnShatterGibs(pos.x, pos.y, pos.z, victim.colorHex, victim.scaleMultiplier);
     this.audio.playShatter();
     this.camera.addTrauma(0.45);
+    this.emitNetEvent({
+      type: 'shatter',
+      x: pos.x,
+      y: pos.y,
+      z: pos.z,
+      colorHex: victim.colorHex,
+      scale: victim.scaleMultiplier,
+    });
+    this.emitNetEvent({ type: 'sfx', sound: 'shatter' });
+    this.emitNetEvent({ type: 'cameraTrauma', amount: 0.45 });
+    this.emitNetEvent({ type: 'haptic', playerId: victim.id, pattern: 'eliminated' });
 
     victim.markEliminated();
     this.mode.onPlayerEliminated(this.ctx, victim, killerId);
@@ -565,6 +617,16 @@ export class RoundController {
     this.entities.spawnShockwave(x, Math.max(0.12, y), z, radius, 0xff5400);
     this.audio.playExplosion();
     this.camera.addTrauma(0.5);
+    this.emitNetEvent({
+      type: 'shockwave',
+      x,
+      y: Math.max(0.12, y),
+      z,
+      maxRadius: radius,
+      colorHex: 0xff5400,
+    });
+    this.emitNetEvent({ type: 'sfx', sound: 'explosion' });
+    this.emitNetEvent({ type: 'cameraTrauma', amount: 0.5 });
 
     for (const p of this.players) {
       if (!p.alive || p.movementLocked) continue;
@@ -631,6 +693,51 @@ export class RoundController {
 
   public getPlayer(id: PlayerId): PlayerRuntimeView | undefined {
     return this.players.find((p) => p.id === id);
+  }
+
+  public exportWorldSnapshot(
+    tick: number,
+    phase: 'ROUND_INTRO' | 'ROUND_ACTIVE'
+  ): WorldNetSnapshot {
+    const modeAction = this.config.modeMeta.actionSpec;
+    const baseCd = modeAction ? modeAction.cooldown : 2.5;
+    const md = this.ctx.modeData;
+
+    const modeVisuals: ModeVisualsNetSnapshot = {};
+    if (typeof md.ringRadius === 'number') modeVisuals.ringRadius = Number(md.ringRadius.toFixed(2));
+    if (typeof md.beamX === 'number' && typeof md.beamZ === 'number') {
+      modeVisuals.beamX = Number(md.beamX.toFixed(2));
+      modeVisuals.beamZ = Number(md.beamZ.toFixed(2));
+      modeVisuals.beamOvercharged = Boolean(md.beamOvercharged);
+    }
+    if (typeof md.discoAngle === 'number') modeVisuals.discoAngle = Number(md.discoAngle.toFixed(3));
+    if (md.lightState === 'green' || md.lightState === 'yellow' || md.lightState === 'red') {
+      modeVisuals.lightState = md.lightState;
+    }
+    if (typeof md.hillX === 'number' && typeof md.hillZ === 'number') {
+      modeVisuals.hillX = Number(md.hillX.toFixed(2));
+      modeVisuals.hillZ = Number(md.hillZ.toFixed(2));
+      modeVisuals.hillRadius = typeof md.hillRadius === 'number' ? md.hillRadius : 2.5;
+      modeVisuals.hillOwnerId =
+        typeof md.hillOwnerId === 'number' ? (md.hillOwnerId as PlayerId) : null;
+    }
+
+    return {
+      tick,
+      phase,
+      elapsed: Number(this.ctx.elapsed.toFixed(2)),
+      timeRemaining: Number(this.ctx.timeRemaining.toFixed(2)),
+      players: this.players.map((p) =>
+        p.exportNetSnapshot(Math.min(1, p.actionCooldown / Math.max(0.2, baseCd)))
+      ),
+      arena: this.arena.exportNetSnapshot(),
+      entities: this.entities.exportNetSnapshot(),
+      modeVisuals,
+      hud: {
+        ...this.ctx.hud,
+        standings: this.ctx.hud.standings.map((s) => ({ ...s })),
+      },
+    };
   }
 
   public dispose(): void {

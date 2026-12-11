@@ -1,18 +1,51 @@
 const MUTE_STORAGE_KEY = 'chaos_cards_party_muted_v1';
+const VOLUME_STORAGE_KEY = 'chaos_cards_party_volume_v1';
 
 export class AudioManager {
   private ctx: AudioContext | null = null;
   private muted = false;
+  private volume = 1;
   private listeners: Set<(muted: boolean) => void> = new Set();
+  private volumeListeners: Set<(volume: number) => void> = new Set();
 
   constructor() {
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
         this.muted = window.localStorage.getItem(MUTE_STORAGE_KEY) === '1';
+        const rawVol = window.localStorage.getItem(VOLUME_STORAGE_KEY);
+        if (rawVol !== null) {
+          const parsed = Number(rawVol);
+          if (Number.isFinite(parsed)) {
+            this.volume = Math.max(0, Math.min(1, parsed));
+          }
+        }
       }
     } catch {
       this.muted = false;
+      this.volume = 1;
     }
+  }
+
+  public getVolume(): number {
+    return this.volume;
+  }
+
+  public setVolume(vol: number): void {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(vol) ? vol : 1));
+    this.volume = clamped;
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(VOLUME_STORAGE_KEY, clamped.toFixed(2));
+      }
+    } catch {
+      // ignore
+    }
+    for (const l of this.volumeListeners) l(this.volume);
+  }
+
+  public onVolumeChange(fn: (volume: number) => void): () => void {
+    this.volumeListeners.add(fn);
+    return () => this.volumeListeners.delete(fn);
   }
 
   public isMuted(): boolean {
@@ -76,7 +109,8 @@ export class AudioManager {
     delay = 0
   ): void {
     const ctx = this.ensureContext();
-    if (!ctx) return;
+    if (!ctx || this.volume <= 0.001) return;
+    const scaledPeak = Math.max(0.0002, gainPeak * this.volume);
     const now = ctx.currentTime + delay;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
@@ -86,7 +120,7 @@ export class AudioManager {
       osc.frequency.exponentialRampToValueAtTime(Math.max(20, freqEnd), now + duration);
     }
     gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(gainPeak, now + Math.min(0.012, duration * 0.25));
+    gain.gain.linearRampToValueAtTime(scaledPeak, now + Math.min(0.012, duration * 0.25));
     gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
     osc.connect(gain);
     gain.connect(ctx.destination);
@@ -96,7 +130,8 @@ export class AudioManager {
 
   private noise(duration: number, gainPeak = 0.12, filterFreq = 1200, delay = 0): void {
     const ctx = this.ensureContext();
-    if (!ctx) return;
+    if (!ctx || this.volume <= 0.001) return;
+    const scaledPeak = Math.max(0.0002, gainPeak * this.volume);
     const sampleRate = ctx.sampleRate;
     const frameCount = Math.max(1, Math.floor(sampleRate * duration));
     const buffer = ctx.createBuffer(1, frameCount, sampleRate);
@@ -113,7 +148,7 @@ export class AudioManager {
 
     const gain = ctx.createGain();
     const now = ctx.currentTime + delay;
-    gain.gain.setValueAtTime(gainPeak, now);
+    gain.gain.setValueAtTime(scaledPeak, now);
     gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
 
     source.connect(filter);

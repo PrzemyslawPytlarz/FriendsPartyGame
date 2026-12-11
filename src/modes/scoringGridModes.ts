@@ -15,7 +15,7 @@ export class CrumbleChaosMode extends BaseGameMode {
     showStandings: false,
     gridType: 'crumble7',
     allowRespawn: false,
-    accentColor: '#FF7F50',
+    accentColor: '#2B3A67',
     create: () => new CrumbleChaosMode(),
   };
 
@@ -79,7 +79,7 @@ export class ColorDropMode extends BaseGameMode {
     showStandings: false,
     gridType: 'colorDrop6',
     allowRespawn: false,
-    accentColor: '#FFC312',
+    accentColor: '#2B3A67',
     create: () => new ColorDropMode(),
   };
 
@@ -137,7 +137,7 @@ export class CrownHoarderMode extends BaseGameMode {
     showStandings: true,
     gridType: 'none',
     allowRespawn: true,
-    accentColor: '#FFD700',
+    accentColor: '#2B3A67',
     create: () => new CrownHoarderMode(),
   };
 
@@ -253,7 +253,7 @@ export class GoldRushMode extends BaseGameMode {
     showStandings: true,
     gridType: 'none',
     allowRespawn: true,
-    accentColor: '#FFB703',
+    accentColor: '#2B3A67',
     create: () => new GoldRushMode(),
   };
 
@@ -372,7 +372,7 @@ export class HillKingMode extends BaseGameMode {
     showStandings: true,
     gridType: 'none',
     allowRespawn: true,
-    accentColor: '#00F5D4',
+    accentColor: '#2B3A67',
     create: () => new HillKingMode(),
   };
 
@@ -530,7 +530,7 @@ export class PaintWarMode extends BaseGameMode {
     showStandings: true,
     gridType: 'paint8',
     allowRespawn: true,
-    accentColor: '#A55EEA',
+    accentColor: '#2B3A67',
     create: () => new PaintWarMode(),
   };
 

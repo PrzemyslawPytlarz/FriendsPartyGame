@@ -16,6 +16,7 @@ import {
 } from '../core/MatchSettings';
 import { DraftStage, MatchPhase, PlayerId, PlayerSlotConfig, RoundOutcome } from '../core/types';
 import { InputProvider } from '../player/InputProvider';
+import { LobbyStationId, LobbyWorld } from './LobbyWorld';
 import { ModeVotePool } from './ModeVotePool';
 import { RoundController } from './RoundController';
 
@@ -59,6 +60,7 @@ export class MatchManager {
   public draftState: DraftRuntimeState | null = null;
 
   public roundController: RoundController | null = null;
+  public lobbyWorld: LobbyWorld | null = null;
   private backdropArena: BaseArena | null = null;
   private roundEndTimer = 0;
   private mapCycleQueue: string[] = [];
@@ -91,6 +93,9 @@ export class MatchManager {
 
   public updateSettings(next: MatchSettings, emit = true): void {
     this.settings = sanitizeMatchSettings(next);
+    if (this.lobbyWorld) {
+      this.lobbyWorld.syncSlots(this.getActiveSlots());
+    }
     if (emit) {
       this.emitChange();
     }
@@ -102,6 +107,7 @@ export class MatchManager {
 
   public goToMainMenu(): void {
     this.teardownRound();
+    this.teardownLobbyWorld();
     this.isSandboxMode = false;
     this.draftState = null;
     this.phase = 'MAIN_MENU';
@@ -111,6 +117,7 @@ export class MatchManager {
 
   public goToCodex(): void {
     this.teardownRound();
+    this.teardownLobbyWorld();
     this.isSandboxMode = false;
     this.phase = 'CODEX';
     this.mountBackdropArena(this.currentMapId);
@@ -119,9 +126,10 @@ export class MatchManager {
 
   public goToLobby(): void {
     this.teardownRound();
+    this.teardownBackdropArena();
     this.isSandboxMode = false;
     this.phase = 'LOBBY';
-    this.mountBackdropArena(this.currentMapId);
+    this.mountLobbyWorld();
     this.emitChange();
   }
 
@@ -130,7 +138,11 @@ export class MatchManager {
    */
   public startMatch(): void {
     this.settings = sanitizeMatchSettings(this.settings);
+    if (getActivePlayerSlots(this.settings).length < 2) {
+      return;
+    }
     this.teardownRound();
+    this.teardownLobbyWorld();
     this.isSandboxMode = false;
     this.isSuddenDeath = false;
     this.currentRoundIndex = 0;
@@ -197,6 +209,7 @@ export class MatchManager {
    */
   public launchSandbox(modeId: string, mapId: string, cardIds: readonly string[]): void {
     this.teardownRound();
+    this.teardownLobbyWorld();
     this.isSandboxMode = true;
     this.isSuddenDeath = false;
     this.currentModeId = modeId;
@@ -268,11 +281,23 @@ export class MatchManager {
       .map((id) => this.registry.getCard(id))
       .filter((c): c is NonNullable<typeof c> => Boolean(c));
 
+    let roundSlots = this.getActiveSlots();
+    if (this.isSandboxMode && roundSlots.length < 2) {
+      // Ensure 1-click Dev/Codex Sandbox always has at least 2 participants without mutating Lobby slots
+      const hasP1 = roundSlots.some((s) => s.id === 0);
+      roundSlots = hasP1
+        ? [...roundSlots, { id: 1, name: 'Sandbox Bot', input: 'bot' }]
+        : [
+            { id: 0, name: this.settings.players[0].name, input: 'keyboard_p1' },
+            { id: 1, name: 'Sandbox Bot', input: 'bot' },
+          ];
+    }
+
     this.roundController = new RoundController(this.rapier, this.scene, this.camera, this.audio, {
       modeMeta,
       mapMeta,
       cardDefs,
-      playerSlots: this.getActiveSlots(),
+      playerSlots: roundSlots,
       roundDuration: this.settings.roundTimerSeconds,
       isFinalRound,
       doubleFinalRoundPoints: this.settings.doubleFinalRoundPoints,
@@ -318,7 +343,7 @@ export class MatchManager {
       lotteryHopsRemaining: 14 + Math.floor(Math.random() * 6),
       winnerPlayerId: pickerId,
       offeredCards: offered,
-      highlightedCardIndex: 0,
+      highlightedCardIndex: -1,
       lockedCardIndex: -1,
       lockedCardName: '',
       botBrowseTimer: 2.4,
@@ -350,32 +375,25 @@ export class MatchManager {
   }
 
   /**
-   * Optional Space/Enter skip for Chaos Draft animations & post-round delay.
+   * Transitions (Chaos Draft lottery & Round End point absorption) play out naturally
+   * without manual skipping so everyone sees all points and picks clearly.
    */
   public skipCurrentTransition(): void {
-    if (this.phase === 'ROUND_END') {
-      this.roundEndTimer = 0.01;
-      return;
-    }
-    if (this.phase === 'CHAOS_DRAFT' && this.draftState) {
-      const ds = this.draftState;
-      if (ds.stage === 'LOTTERY_PAUSE' || ds.stage === 'LOTTERY_SPIN') {
-        ds.highlightedLotteryIndex = Math.max(0, ds.eligiblePlayerIds.indexOf(ds.winnerPlayerId));
-        ds.stage = 'LOTTERY_REVEAL';
-        ds.stageTimer = 0.6;
-        this.audio.playCardReveal();
-        this.emitChange();
-      } else if (ds.stage === 'LOTTERY_REVEAL') {
-        ds.stage = 'PICKING';
-        ds.stageTimer = 0;
-        this.emitChange();
-      } else if (ds.stage === 'CARD_LOCKED') {
-        ds.stageTimer = 0.01;
-      }
-    }
+    // Intentionally disabled: neither ROUND_END nor CHAOS_DRAFT can be skipped.
   }
 
-  public update(dt: number, inputProvider: InputProvider): void {
+  public update(
+    dt: number,
+    inputProvider: InputProvider,
+    frozenLobbySlots?: ReadonlySet<PlayerId>,
+    onLobbyStationInteract?: (playerId: PlayerId, station: LobbyStationId) => void
+  ): void {
+    // 0. Interactive 3D Walkable Lobby
+    if (this.phase === 'LOBBY' && this.lobbyWorld) {
+      this.lobbyWorld.update(dt, inputProvider, frozenLobbySlots, onLobbyStationInteract);
+      return;
+    }
+
     // 1. Live orbiting 3D backdrop arena during menu/draft/summary screens
     if (this.backdropArena) {
       this.backdropArena.update(dt);
@@ -499,8 +517,9 @@ export class MatchManager {
     } else if (ds.stage === 'LOTTERY_REVEAL') {
       ds.stageTimer -= dt;
       if (ds.stageTimer <= 0) {
+        const winnerSlot = this.settings.players[ds.winnerPlayerId];
         ds.stage = 'PICKING';
-        ds.highlightedCardIndex = 0;
+        ds.highlightedCardIndex = winnerSlot?.input === 'bot' ? 0 : -1;
         ds.botBrowseTimer = 2.4;
         this.emitChange();
       }
@@ -526,13 +545,14 @@ export class MatchManager {
         // Winning human player can navigate cards with their bound keyboard/gamepad!
         const nav = inputProvider.pollUiNav(winnerSlot.input, dt);
         if (nav.dx !== 0) {
+          const baseIdx = ds.highlightedCardIndex < 0 ? 0 : ds.highlightedCardIndex;
           ds.highlightedCardIndex =
-            (ds.highlightedCardIndex + nav.dx + ds.offeredCards.length) % ds.offeredCards.length;
+            (baseIdx + nav.dx + ds.offeredCards.length) % ds.offeredCards.length;
           this.audio.playUiClick();
           this.emitChange();
         }
         if (nav.confirm) {
-          this.selectDraftCard(ds.highlightedCardIndex);
+          this.selectDraftCard(Math.max(0, ds.highlightedCardIndex));
         }
         inputProvider.endTick();
       }
@@ -545,7 +565,30 @@ export class MatchManager {
     }
   }
 
+  public mountLobbyWorld(): void {
+    if (this.lobbyWorld) {
+      this.lobbyWorld.syncSlots(this.getActiveSlots());
+      return;
+    }
+    this.teardownBackdropArena();
+    this.lobbyWorld = new LobbyWorld(
+      this.rapier,
+      this.scene,
+      this.camera,
+      this.audio,
+      this.getActiveSlots()
+    );
+  }
+
+  public teardownLobbyWorld(): void {
+    if (this.lobbyWorld) {
+      this.lobbyWorld.dispose();
+      this.lobbyWorld = null;
+    }
+  }
+
   public mountBackdropArena(mapId: string): void {
+    this.teardownLobbyWorld();
     this.teardownBackdropArena();
     const meta = this.registry.getMap(mapId) ?? this.registry.maps[0];
     this.backdropArena = new BaseArena(meta, this.scene, null, null, 'none');
@@ -553,14 +596,14 @@ export class MatchManager {
     this.camera.setMode('menu_orbit', this.backdropArena.halfExtent);
   }
 
-  private teardownBackdropArena(): void {
+  public teardownBackdropArena(): void {
     if (this.backdropArena) {
       this.backdropArena.dispose();
       this.backdropArena = null;
     }
   }
 
-  private teardownRound(): void {
+  public teardownRound(): void {
     if (this.roundController) {
       this.roundController.dispose();
       this.roundController = null;
@@ -569,6 +612,7 @@ export class MatchManager {
 
   public dispose(): void {
     this.teardownRound();
+    this.teardownLobbyWorld();
     this.teardownBackdropArena();
   }
 }
